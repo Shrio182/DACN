@@ -339,6 +339,14 @@ def preprocess_image(pil_img: Image.Image) -> torch.Tensor:
 
 
 # ─── MODEL REGISTRY & LOADING ───────────────────────────────────────────────────
+UNIFIED_MODEL_CFG = {
+    "label": "Unified Transformer v2",
+    "pt": find_artifact_file("artifacts/unified/best_unified.pt", "best_unified.pt"),
+    "vocab": find_artifact_file("artifacts/unified/vocab_unified.json", "vocab_unified.json"),
+    "num_classes": 14,
+    "weight": 1.0,
+}
+
 MODEL_REGISTRY = {
     "archive": {
         "label": "IU-Xray Archive",
@@ -364,67 +372,110 @@ MODEL_REGISTRY = {
 }
 
 
+def _load_single_model(key: str, cfg: dict, device: torch.device) -> dict:
+    """Load one checkpoint + vocabulary pair with auto-detection of v1/v2 architecture settings."""
+    import traceback
+
+    pt_path, vocab_path = cfg["pt"], cfg["vocab"]
+    if not os.path.isfile(pt_path) or not os.path.isfile(vocab_path):
+        return {"error": f"File not found: {pt_path}", "label": cfg["label"], "missing": True}
+
+    try:
+        with open(vocab_path, "r", encoding="utf-8") as f:
+            raw_tok = json.load(f)
+        tok = raw_tok.get("vocab", raw_tok) if isinstance(raw_tok, dict) and "vocab" in raw_tok else raw_tok
+        id2word = {v: k for k, v in tok.items()}
+        vocab_size = len(tok)
+        pad_idx = tok.get("<pad>", 0)
+        bos_idx = tok.get("<bos>", 1)
+        eos_idx = tok.get("<eos>", 2)
+
+        ckpt = torch.load(pt_path, map_location="cpu", weights_only=False)
+        state = ckpt.get("model_state_dict", ckpt.get("state_dict", ckpt))
+        saved_mcfg = ckpt.get("model_config", {}) if isinstance(ckpt, dict) else {}
+
+        mlc_key = next(
+            (k for k in state if "mlc_head" in k and ("proj.weight" in k or "fc" in k)),
+            None,
+        )
+        num_classes = (
+            int(state[mlc_key].shape[0])
+            if mlc_key and state[mlc_key].ndim == 2
+            else cfg["num_classes"]
+        )
+
+        mcfg = ModelConfig()
+        mcfg.vocab_size = vocab_size
+        mcfg.pad_idx = pad_idx
+        mcfg.num_mlc_labels = num_classes
+
+        # Auto-detect v1/v2 architecture fields from saved config or state_dict shapes
+        if isinstance(saved_mcfg, dict):
+            for attr in ("img_size", "patch_size", "d_model", "nhead", "num_encoder_layers", "num_decoder_layers", "dim_feedforward", "max_seq_len", "memory_dim", "use_mlc_conditioning", "num_disease_prompts", "encoder_backbone", "encoder_pretrained"):
+                if attr in saved_mcfg:
+                    setattr(mcfg, attr, saved_mcfg[attr])
+
+        if "encoder.pos_embed" in state:
+            num_pos = int(state["encoder.pos_embed"].shape[1]) - 1
+            if num_pos == (mcfg.img_size // 16) ** 2:
+                mcfg.patch_size = 16
+            elif num_pos == (mcfg.img_size // 32) ** 2:
+                mcfg.patch_size = 32
+        elif "encoder.patch_embed.proj.weight" in state:
+            patch_in = int(state["encoder.patch_embed.proj.weight"].shape[1])
+            if patch_in == 16 * 16 * mcfg.in_channels:
+                mcfg.patch_size = 16
+            elif patch_in == 32 * 32 * mcfg.in_channels:
+                mcfg.patch_size = 32
+
+        if any("mlc_proj" in k for k in state):
+            mcfg.use_mlc_conditioning = True
+            proj_out_key = next((k for k in state if "mlc_proj.3.weight" in k), None)
+            if proj_out_key:
+                mcfg.num_disease_prompts = max(1, int(state[proj_out_key].shape[0]) // mcfg.d_model)
+        else:
+            mcfg.use_mlc_conditioning = False
+
+        tcfg = TrainConfig()
+        model = MulticriteriaTransformer(mcfg, tcfg)
+        model.load_state_dict(state, strict=False)
+        model.eval()
+        model.to(device)
+        return {
+            "model": model,
+            "tok": tok,
+            "id2word": id2word,
+            "bos": bos_idx,
+            "eos": eos_idx,
+            "pad": pad_idx,
+            "device": device,
+            "num_classes": num_classes,
+            "label": cfg["label"],
+            "weight": cfg["weight"],
+        }
+    except Exception as ex:
+        return {"error": str(ex), "traceback": traceback.format_exc(), "label": cfg["label"]}
+
+
 @st.cache_resource(show_spinner=False)
 def load_all_models():
-    import traceback
+    """
+    Auto-detect and prioritize the unified v2 model (artifacts/unified/best_unified.pt + vocab_unified.json)
+    if present on disk; otherwise safely fall back to the 3 legacy checkpoints.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    unified_pt = UNIFIED_MODEL_CFG["pt"]
+    unified_vocab = UNIFIED_MODEL_CFG["vocab"]
+    if os.path.isfile(unified_pt) and os.path.isfile(unified_vocab):
+        unified_entry = _load_single_model("unified", UNIFIED_MODEL_CFG, device)
+        if "model" in unified_entry:
+            return {"unified": unified_entry}
+        print(f"[Model Loader Warning] Unified model failed to load ({unified_entry.get('error')}); falling back to legacy checkpoints.")
+
     loaded = {}
     for key, cfg in MODEL_REGISTRY.items():
-        pt_path, vocab_path = cfg["pt"], cfg["vocab"]
-        if not os.path.isfile(pt_path) or not os.path.isfile(vocab_path):
-            loaded[key] = {"error": f"File not found: {pt_path}", "label": cfg["label"], "missing": True}
-            continue
-        try:
-            with open(vocab_path, "r", encoding="utf-8") as f:
-                tok = json.load(f)
-            id2word = {v: k for k, v in tok.items()}
-            vocab_size = len(tok)
-            pad_idx = tok.get("<pad>", 0)
-            bos_idx = tok.get("<bos>", 1)
-            eos_idx = tok.get("<eos>", 2)
-            ckpt = torch.load(pt_path, map_location="cpu", weights_only=False)
-            state = ckpt.get("model_state_dict", ckpt.get("state_dict", ckpt))
-            mlc_key = next(
-                (k for k in state if "mlc_head" in k and ("proj.weight" in k or "fc" in k)),
-                None,
-            )
-            num_classes = (
-                int(state[mlc_key].shape[0])
-                if (mlc_key and state[mlc_key].shape[0] in (14, 65))
-                else cfg["num_classes"]
-            )
-            mcfg = ModelConfig()
-            mcfg.vocab_size = vocab_size
-            mcfg.pad_idx = pad_idx
-            mcfg.num_mlc_labels = num_classes
-            # Auto-detect patch_size & MLC conditioning from checkpoint state for seamless backward/forward compatibility
-            if "encoder.pos_embed" in state:
-                num_pos = int(state["encoder.pos_embed"].shape[1]) - 1
-                if num_pos == (mcfg.img_size // 16) ** 2:
-                    mcfg.patch_size = 16
-                elif num_pos == (mcfg.img_size // 32) ** 2:
-                    mcfg.patch_size = 32
-            mcfg.use_mlc_conditioning = any("mlc_proj" in k for k in state)
-            tcfg = TrainConfig()
-
-            model = MulticriteriaTransformer(mcfg, tcfg)
-            model.load_state_dict(state, strict=False)
-            model.eval()
-            model.to(device)
-            loaded[key] = {
-                "model": model,
-                "tok": tok,
-                "id2word": id2word,
-                "bos": bos_idx,
-                "eos": eos_idx,
-                "pad": pad_idx,
-                "device": device,
-                "num_classes": num_classes,
-                "label": cfg["label"],
-                "weight": cfg["weight"],
-            }
-        except Exception as ex:
-            loaded[key] = {"error": str(ex), "traceback": traceback.format_exc(), "label": cfg["label"]}
+        loaded[key] = _load_single_model(key, cfg, device)
     return loaded
 
 
