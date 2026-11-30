@@ -75,20 +75,20 @@ _MESH_TO_CORE_MAP = {
 }
 
 _PATHOLOGY_KEYWORDS = {
-    0: ["mediastinum", "aorta", "mediastinal", "cardiomediastinal"],
-    1: ["cardiomegaly", "enlarged heart", "heart size", "cardiac silhouette"],
-    2: ["opacity", "opacities", "airspace", "infiltrate", "emphysema", "hyperexpansion", "hyperinflation", "chronic obstructive"],
-    3: ["nodule", "granuloma", "mass", "lesion"],
-    4: ["edema", "congestion", "pulmonary edema"],
+    0: ["widened mediastinum", "mediastinal widening", "enlarged mediastinum", "tortuous aorta", "unfolded aorta"],
+    1: ["cardiomegaly", "enlarged heart", "heart is enlarged", "enlarged cardiac", "borderline heart"],
+    2: ["opacity", "opacities", "airspace disease", "infiltrate", "infiltrates", "emphysema", "hyperexpansion", "hyperinflation", "chronic obstructive", "copd"],
+    3: ["nodule", "nodules", "granuloma", "mass", "masses", "lesion", "lesions"],
+    4: ["edema", "congestion", "pulmonary edema", "vascular congestion"],
     5: ["consolidation", "consolidated"],
-    6: ["pneumonia", "infiltrate", "infectious"],
+    6: ["pneumonia", "infectious process"],
     7: ["atelectasis", "atelectatic", "collapse"],
     8: ["pneumothorax"],
-    9: ["effusion", "pleural effusion", "fluid"],
-    10: ["pleural", "thickening"],
-    11: ["fibrosis", "fibrotic", "interstitial"],
-    12: ["fracture", "fractures", "broken", "rib"],
-    13: ["clips", "wires", "sternotomy", "catheter", "hardware", "device", "surgical"],
+    9: ["effusion", "pleural effusion", "pleural fluid"],
+    10: ["pleural thickening", "apical thickening"],
+    11: ["fibrosis", "fibrotic", "interstitial", "scarring"],
+    12: ["fracture", "fractures", "broken rib"],
+    13: ["clips", "wires", "sternotomy", "catheter", "tubes", "pacemaker", "hardware", "surgical"],
 }
 
 
@@ -397,6 +397,14 @@ def load_all_models():
             mcfg.vocab_size = vocab_size
             mcfg.pad_idx = pad_idx
             mcfg.num_mlc_labels = num_classes
+            # Auto-detect patch_size & MLC conditioning from checkpoint state for seamless backward/forward compatibility
+            if "encoder.pos_embed" in state:
+                num_pos = int(state["encoder.pos_embed"].shape[1]) - 1
+                if num_pos == (mcfg.img_size // 16) ** 2:
+                    mcfg.patch_size = 16
+                elif num_pos == (mcfg.img_size // 32) ** 2:
+                    mcfg.patch_size = 32
+            mcfg.use_mlc_conditioning = any("mlc_proj" in k for k in state)
             tcfg = TrainConfig()
 
             model = MulticriteriaTransformer(mcfg, tcfg)
@@ -492,44 +500,118 @@ def _compute_mlc_consensus(results: dict, all_entries: dict) -> np.ndarray:
 
 
 def _has_affirmative_keyword(text_low: str, keywords: list[str]) -> bool:
-    """Return True if any pathology keyword appears outside an immediate negation phrase."""
-    for kw in keywords:
-        for m in re.finditer(rf"\b{re.escape(kw)}\b", text_low):
-            prefix = text_low[max(0, m.start() - 35) : m.start()]
-            if not re.search(r"\b(?:no|without|nor|free of|negative for|absence of)\b[^.]*$", prefix):
-                return True
+    """Return True if any pathology keyword appears affirmatively inside a non-negated sentence."""
+    for sent in re.split(r"[.;!?]+", text_low):
+        sent = sent.strip()
+        if not sent:
+            continue
+        if re.search(r"\b(?:within normal limits|unremarkable|intact|no evidence|little change)\b", sent):
+            continue
+        for kw in keywords:
+            for m in re.finditer(rf"\b{re.escape(kw)}\b", sent):
+                prefix = sent[: m.start()]
+                if not re.search(r"\b(?:no|not|without|nor|free of|negative for|absence of|clear of)\b", prefix):
+                    return True
     return False
 
 
-def _score_report_candidate(raw_en: str, clean_en: str, mlc_probs: np.ndarray, model_weight: float) -> float:
+_GENERIC_BOILERPLATE_PHRASES = (
+    "pa and lateral views",
+    "portable",
+    "comparison with",
+    "compared to",
+)
+_FULL_NEGATION_PHRASES = (
+    "within normal limits",
+    "no pleural effusion",
+    "lungs are clear",
+)
+_SPECIFIC_FINDING_KEYWORDS = [
+    kw for kws in _PATHOLOGY_KEYWORDS.values() for kw in kws
+] + [
+    "spondylosis", "degenerative", "osteophyte", "scarring", "granuloma",
+    "calcified", "calcification", "emphysema", "hyperexpansion", "hyperinflation",
+    "copd", "hernia", "eventration", "kyphosis", "scoliosis", "tortuosity",
+    "atherosclerosis", "vascular congestion", "lymphadenopathy",
+]
+
+
+def _compute_mlc_peak(results: dict, all_entries: dict) -> np.ndarray:
+    """Compute per-pathology peak probability across loaded models."""
+    max_probs = np.zeros(14, dtype=np.float32)
+    for key, (_, probs_np, _) in results.items():
+        probs14 = (
+            _map_archive_to_core(probs_np)
+            if all_entries[key]["num_classes"] == 65
+            else probs_np[:14].astype(np.float32)
+        )
+        max_probs = np.maximum(max_probs, probs14)
+    return max_probs
+
+
+def _score_report_candidate(
+    raw_en: str,
+    clean_en: str,
+    mlc_probs: np.ndarray,
+    model_weight: float,
+    mlc_peak: np.ndarray | None = None,
+) -> float:
     words = [w.lower() for w in re.findall(r"\b[a-zA-Z]+\b", clean_en)]
     if len(words) < 5:
         return -999.0
     lexical_diversity = len(set(words)) / max(len(words), 1)
     length_bonus = 2.0 if 12 <= len(words) <= 65 else (-0.5 if len(words) > 65 else 0.5)
     keyword_bonus = 0.0
+    raw_low = raw_en.lower()
     clean_low = clean_en.lower()
-    has_strong_abnormality = False
+
+    has_affirmative_disease = _has_affirmative_keyword(clean_low, _SPECIFIC_FINDING_KEYWORDS)
+
+    # 1. Penalize generic MIMIC boilerplate templates when no specific pathology is stated
+    if any(p in raw_low or p in clean_low for p in _GENERIC_BOILERPLATE_PHRASES) and not has_affirmative_disease:
+        keyword_bonus -= 2.4
+
+    # 2. Check MLC alignment & penalize purely negative templates when MLC detects strong pathology
+    mlc_ref = mlc_probs
+    if mlc_peak is not None:
+        mlc_ref = np.maximum(mlc_probs[:14], mlc_peak[:14]) if mlc_probs is not None else mlc_peak
+
     if mlc_probs is not None:
-        has_strong_abnormality = bool(np.max(mlc_probs[:14]) >= 0.40)
         for idx in range(min(14, len(mlc_probs))):
             if mlc_probs[idx] >= 0.35 and _has_affirmative_keyword(clean_low, _PATHOLOGY_KEYWORDS.get(idx, [])):
                 keyword_bonus += 1.5
-    if has_strong_abnormality and "lungs are clear" in clean_low and keyword_bonus == 0.0:
-        keyword_bonus -= 1.5
-    xxxx_penalty = -1.2 if "xxxx" in raw_en.lower() else 0.0
+
+    high_mlc_triggered = False
+    if mlc_ref is not None and len(mlc_ref) >= 10:
+        # Index 9 = Effusion (>=0.50), Index 1 = Cardiomegaly (>=0.35), Index 3 = Lung Lesion (>=0.45)
+        high_mlc_triggered = bool(
+            mlc_ref[9] >= 0.50 or mlc_ref[1] >= 0.35 or mlc_ref[3] >= 0.45
+        )
+    if high_mlc_triggered and not has_affirmative_disease:
+        neg_hits = sum(1 for phrase in _FULL_NEGATION_PHRASES if phrase in clean_low)
+        if neg_hits > 0:
+            keyword_bonus -= 2.2
+
+    xxxx_penalty = -1.2 if "xxxx" in raw_low else 0.0
     return (lexical_diversity * 3.0) + length_bonus + keyword_bonus + model_weight + xxxx_penalty
 
 
-def select_best_report(results: dict, all_entries: dict, mlc_probs: np.ndarray) -> tuple[str, str]:
+def select_best_report(
+    results: dict,
+    all_entries: dict,
+    mlc_probs: np.ndarray,
+    mlc_peak: np.ndarray | None = None,
+) -> tuple[str, str]:
     """Return (winning_model_key, raw_english_report) with highest quality score."""
+    if mlc_peak is None and all_entries:
+        mlc_peak = _compute_mlc_peak(results, all_entries)
     scored = []
     for key, (raw_en, _, _) in results.items():
         if not raw_en:
             continue
         clean_en = format_clinical_report(raw_en)
         weight = all_entries[key]["weight"] if (all_entries and key in all_entries) else 0.33
-        sc = _score_report_candidate(raw_en, clean_en, mlc_probs, weight)
+        sc = _score_report_candidate(raw_en, clean_en, mlc_probs, weight, mlc_peak=mlc_peak)
         scored.append((sc, key, raw_en))
     if not scored:
         first_key = next(iter(results))
@@ -547,8 +629,8 @@ def _extract_decoder_cross_attention(
     special_ids: tuple[int, ...] = (),
 ) -> torch.Tensor | None:
     """
-    Extract averaged Decoder Cross-Attention over Frontal spatial patches (14x14)
-    from the generated report tokens without adding checkpoint parameters.
+    Extract averaged Decoder Cross-Attention over Frontal spatial patches (grid_h x grid_w)
+    from the generated report tokens (supports 14x14, 28x28, and MLC-conditioned memory).
     """
     if token_ids is None or token_ids.numel() == 0:
         return None
@@ -556,54 +638,38 @@ def _extract_decoder_cross_attention(
     if decoder is None:
         return None
 
-    regional_features, _ = model.encoder(images)
-    num_patches = model.encoder.patch_embed.num_patches
-    side = int(num_patches ** 0.5)
-    if side * side != num_patches:
+    num_patches = getattr(model.encoder, "num_patches", None)
+    grid_size = getattr(model.encoder, "grid_size", None)
+    if num_patches is None or grid_size is None:
         return None
+    gh, gw = grid_size
 
     max_seq = decoder.pos_embed.size(1)
     tgt_ids = token_ids[:, :max_seq]
-    T = tgt_ids.size(1)
-    if T == 0:
+    if tgt_ids.size(1) == 0:
         return None
 
-    x = decoder.token_embed(tgt_ids) + decoder.pos_embed[:, :T, :]
-    mask = decoder._causal_mask(T, x.device)
+    if hasattr(model, "get_cross_attention"):
+        raw_layers = model.get_cross_attention(images, tgt_ids)
+    else:
+        regional_features, _ = model.encoder(images)
+        _, _, raw_layers = decoder(tgt_ids, regional_features, return_cross_attn=True)
 
-    layer_maps = []
-    for layer in decoder.layers:
-        a, _ = layer.self_attn(x, x, x, attn_mask=mask, need_weights=False)
-        x = layer.norm1(x + a)
-        a, cross_w = layer.cross_attn(
-            x,
-            regional_features,
-            regional_features,
-            need_weights=True,
-            average_attn_weights=True,
-        )
-        x = layer.norm2(x + a)
-        x = layer.norm3(x + layer.ffn(x))
-        # Frontal patches occupy [0 : num_patches]
-        layer_maps.append(cross_w[:, :, :num_patches])
-
+    # Frontal patches always occupy [0 : num_patches] even when Lateral & MLC prompt tokens are appended
+    layer_maps = [cw[:, :, :num_patches] for cw in raw_layers]
     if not layer_maps:
         return None
 
-    # Average across all decoder layers for balanced spatial grounding
     cross_mean = torch.stack(layer_maps, dim=0).mean(dim=0)  # (B, T, num_patches)
-
-    # Keep only valid report word tokens (ignore <bos>, <eos>, <pad>)
     valid_mask = torch.ones_like(tgt_ids, dtype=torch.bool)
     for sid in special_ids:
         valid_mask &= tgt_ids != sid
     if valid_mask.any():
-        weights = valid_mask[0]
-        token_avg = cross_mean[0, weights].mean(dim=0)
+        token_avg = cross_mean[0, valid_mask[0]].mean(dim=0)
     else:
         token_avg = cross_mean[0].mean(dim=0)
 
-    return token_avg.reshape(1, 1, side, side)
+    return token_avg.reshape(1, 1, gh, gw)
 
 
 def create_attention_overlay(

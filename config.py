@@ -7,10 +7,18 @@ from dataclasses import dataclass
 
 @dataclass
 class ModelConfig:
-    # --- Cấu hình ảnh đầu vào (IEEE TMI 2022: 448x448, patch 32x32) ---
+    # --- Cấu hình ảnh đầu vào (hỗ trợ mặc định 32x32=196 patches và nâng cấp 16x16=784 patches) ---
     img_size: int = 448            # Kích thước ảnh chuẩn hóa: 448 x 448
-    patch_size: int = 32           # Kích thước mỗi patch vuông: 32 x 32 -> (448/32)^2 = 196 patches/view
+    patch_size: int = 32           # 32 -> 14x14 (196 patches, tương thích checkpoint cũ); 16 -> 28x28 (784 patches)
     in_channels: int = 1           # Ảnh X-quang Grayscale 1 kênh
+
+    # --- Tùy chọn Backbone Encoder tiền huấn luyện y khoa / thị giác ---
+    encoder_backbone: str = "vit"  # "vit" (thuần từ đầu), hoặc "biomedclip" / "timm:<name>" / "open_clip:<model>:<pretrained>"
+    encoder_pretrained: bool = False
+
+    # --- Dẫn đường trực tiếp từ nhánh MLC sang Decoder ---
+    use_mlc_conditioning: bool = False  # True -> chiếu xác suất MLC thành Disease Prompt Tokens ghép vào Decoder Memory
+    num_disease_prompts: int = 4        # Số token ngữ cảnh bệnh lý sinh ra từ mlc_proj
 
     # --- Kích thước mô hình Transformer (d_model = 512, 8 heads, 3 tầng) ---
     d_model: int = 512             # Chiều vector ẩn chung cho cả Encoder và Decoder
