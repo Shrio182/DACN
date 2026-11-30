@@ -38,6 +38,40 @@ def mlc_bce_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
     return F.binary_cross_entropy_with_logits(logits, labels)
 
 
+def asymmetric_mlc_loss(
+    logits: torch.Tensor,
+    labels: torch.Tensor,
+    gamma_neg: float = 4.0,
+    gamma_pos: float = 1.0,
+    clip: float = 0.05,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """
+    Asymmetric Loss (Ridnik et al.) cho bài toán phân loại đa nhãn X-quang mất cân bằng nặng:
+    Giảm phạt các mẫu âm tính dễ (easy negatives) và tập trung gradient vào các ca bệnh dương tính hiếm.
+    """
+    xs_pos = torch.sigmoid(logits)
+    xs_neg = 1.0 - xs_pos
+
+    if clip > 0.0:
+        xs_neg = (xs_neg + clip).clamp(max=1.0)
+
+    los_pos = labels * torch.log(xs_pos.clamp(min=eps))
+    los_neg = (1.0 - labels) * torch.log(xs_neg.clamp(min=eps))
+
+    if gamma_neg > 0.0 or gamma_pos > 0.0:
+        pt0 = xs_pos * labels
+        pt1 = xs_neg * (1.0 - labels)
+        pt = pt0 + pt1
+        one_sided_gamma = gamma_pos * labels + gamma_neg * (1.0 - labels)
+        one_sided_w = torch.pow(1.0 - pt, one_sided_gamma)
+        loss = -(los_pos + los_neg) * one_sided_w
+    else:
+        loss = -(los_pos + los_neg)
+
+    return loss.mean()
+
+
 def itm_triplet_loss(
     sim_matrix: torch.Tensor,   # (B, B) ma trận độ tương đồng cosine giữa ảnh và văn bản
     epsilon: float = 0.05,      # lề cách biệt Triplet Margin (theo bài báo: epsilon = 0.05)
