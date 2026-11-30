@@ -15,6 +15,7 @@ from .heads import MLCHead, ITMHead
 from .losses import (
     term_weighted_cross_entropy,
     mlc_bce_loss,
+    asymmetric_mlc_loss,
     itm_triplet_loss,
 )
 
@@ -25,10 +26,43 @@ class MulticriteriaTransformer(nn.Module):
         self.mcfg = mcfg
         self.tcfg = tcfg
         self.use_mlc_conditioning = bool(getattr(mcfg, "use_mlc_conditioning", False))
+        self.mlc_head_type = getattr(mcfg, "mlc_head_type", "cls")
+        self.loss_mlc_type = getattr(mcfg, "loss_mlc_type", "bce")
+        self.itm_mode = getattr(mcfg, "itm_mode", "cls_cosine")
+
         self.encoder = ViTEncoder(mcfg)
         self.decoder = MemoryAugmentedDecoder(mcfg)
-        self.mlc_head = MLCHead(mcfg.d_model, mcfg.num_mlc_labels)
-        self.itm_head = ITMHead(mcfg.d_model, mcfg.itm_dim, mcfg.temporal_alpha)
+        self.mlc_head = MLCHead(
+            mcfg.d_model,
+            mcfg.num_mlc_labels,
+            head_type=self.mlc_head_type,
+            nhead=mcfg.nhead,
+            dropout=mcfg.dropout,
+        )
+        self.itm_head = ITMHead(
+            mcfg.d_model,
+            mcfg.itm_dim,
+            mcfg.temporal_alpha,
+            mode=self.itm_mode,
+        )
+
+    def _compute_mlc_loss(self, mlc_logits: torch.Tensor, mlc_labels: torch.Tensor) -> torch.Tensor:
+        if self.loss_mlc_type == "asl":
+            return asymmetric_mlc_loss(
+                mlc_logits,
+                mlc_labels,
+                gamma_neg=getattr(self.tcfg, "asl_gamma_neg", 4.0),
+                gamma_pos=getattr(self.tcfg, "asl_gamma_pos", 1.0),
+                clip=getattr(self.tcfg, "asl_clip", 0.05),
+            )
+        return mlc_bce_loss(mlc_logits, mlc_labels)
+
+    def forward_mlc_only(self, images: torch.Tensor, mlc_labels: torch.Tensor):
+        """Giai đoạn 1: Tiền huấn luyện Encoder + Disease-Query MLC để khóa vùng bệnh lý."""
+        regional_features, cls_global = self.encoder(images)
+        mlc_logits = self.mlc_head(cls_global, regional_features)
+        l_mlc = self._compute_mlc_loss(mlc_logits, mlc_labels)
+        return l_mlc, {"mlc": l_mlc.item(), "total": l_mlc.item()}, mlc_logits
 
     def forward(
         self,
@@ -36,6 +70,7 @@ class MulticriteriaTransformer(nn.Module):
         report_ids: torch.Tensor,              # (B, T)
         mlc_labels: torch.Tensor = None,       # (B, num_labels)
         term_weight_table: torch.Tensor = None,
+        use_gt_mlc_ratio: float = 0.0,
     ):
         # 1. Trích xuất đặc trưng thị giác qua Vision Transformer
         regional_features, cls_global = self.encoder(images)
@@ -44,9 +79,13 @@ class MulticriteriaTransformer(nn.Module):
         mlc_logits = None
         mlc_probs = None
         if self.use_mlc_conditioning or mlc_labels is not None:
-            mlc_logits = self.mlc_head(cls_global)
+            mlc_logits = self.mlc_head(cls_global, regional_features)
             if self.use_mlc_conditioning:
-                mlc_probs = torch.sigmoid(mlc_logits)
+                pred_probs = torch.sigmoid(mlc_logits)
+                if mlc_labels is not None and use_gt_mlc_ratio > 0.0:
+                    mlc_probs = (1.0 - use_gt_mlc_ratio) * pred_probs + use_gt_mlc_ratio * mlc_labels
+                else:
+                    mlc_probs = pred_probs
 
         # 3. Chuẩn bị đầu vào cho Decoder theo nguyên tắc Teacher Forcing
         dec_input = report_ids[:, :-1]
@@ -69,14 +108,19 @@ class MulticriteriaTransformer(nn.Module):
 
         # Tiêu chí 2: Multi-Label Classification Loss (L_MLC)
         if mlc_labels is not None:
-            l_mlc = mlc_bce_loss(mlc_logits, mlc_labels)
+            l_mlc = self._compute_mlc_loss(mlc_logits, mlc_labels)
             total_loss = total_loss + self.tcfg.lambda_mlc * l_mlc
             loss_dict["mlc"] = l_mlc.item()
 
         # Tiêu chí 3: Temporal-Weighted Image-Text Matching Loss (L_ITM)
         if term_weight_table is not None:
             padding_mask = (dec_input != self.mcfg.pad_idx)
-            sim_matrix = self.itm_head(cls_global, txt_features, padding_mask)
+            sim_matrix = self.itm_head(
+                cls_global,
+                txt_features,
+                padding_mask,
+                regional_features=regional_features if self.itm_mode == "region_token" else None,
+            )
             l_itm = itm_triplet_loss(sim_matrix, self.tcfg.itm_epsilon, self.tcfg.itm_mu)
             total_loss = total_loss + self.tcfg.lambda_itm_max * l_itm
             loss_dict["itm"] = l_itm.item()
@@ -86,9 +130,30 @@ class MulticriteriaTransformer(nn.Module):
 
     @torch.no_grad()
     def predict_mlc(self, images: torch.Tensor) -> torch.Tensor:
-        _, cls_global = self.encoder(images)
-        logits = self.mlc_head(cls_global)
+        regional_features, cls_global = self.encoder(images)
+        logits = self.mlc_head(cls_global, regional_features)
         return torch.sigmoid(logits)
+
+    @torch.no_grad()
+    def get_disease_attention(
+        self,
+        images: torch.Tensor,
+        threshold: float = 0.35,
+        no_finding_idx: int | None = 13,
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
+        """Trích bản đồ không gian vùng bệnh từ Disease-Query MLC Head (nếu bật v2)."""
+        regional_features, cls_global = self.encoder(images)
+        if self.mlc_head_type != "disease_query":
+            probs = torch.sigmoid(self.mlc_head(cls_global, regional_features))
+            return None, probs
+        return self.mlc_head.get_disease_heatmap(
+            cls_global,
+            regional_features,
+            num_patches=self.encoder.num_patches,
+            grid_size=self.encoder.grid_size,
+            threshold=threshold,
+            no_finding_idx=no_finding_idx,
+        )
 
     @torch.no_grad()
     def get_cross_attention(
@@ -98,7 +163,11 @@ class MulticriteriaTransformer(nn.Module):
     ) -> list[torch.Tensor]:
         """Extract Decoder Cross-Attention layers (with optional MLC disease prompts)."""
         regional_features, cls_global = self.encoder(images)
-        mlc_probs = torch.sigmoid(self.mlc_head(cls_global)) if self.use_mlc_conditioning else None
+        mlc_probs = (
+            torch.sigmoid(self.mlc_head(cls_global, regional_features))
+            if self.use_mlc_conditioning
+            else None
+        )
         max_seq = self.decoder.pos_embed.size(1)
         tgt_ids = token_ids[:, :max_seq]
         _, _, cross_attns = self.decoder(
@@ -115,12 +184,14 @@ class MulticriteriaTransformer(nn.Module):
         images: torch.Tensor,
         img_size: int = 448,
         cross_attention: torch.Tensor = None,
+        disease_attention: torch.Tensor = None,
         return_patch_grid: bool = False,
     ):
         return self.encoder.get_attention_heatmap(
             images,
             img_size=img_size,
             cross_attention=cross_attention,
+            disease_attention=disease_attention,
             return_patch_grid=return_patch_grid,
         )
 
@@ -139,14 +210,22 @@ class MulticriteriaTransformer(nn.Module):
     ) -> torch.Tensor:
         device = images.device
         regional_features, cls_global = self.encoder(images)
-        mlc_probs = torch.sigmoid(self.mlc_head(cls_global)) if self.use_mlc_conditioning else None
+        mlc_probs = (
+            torch.sigmoid(self.mlc_head(cls_global, regional_features))
+            if self.use_mlc_conditioning
+            else None
+        )
         max_len = max_len or self.mcfg.max_seq_len
         B = images.size(0)
 
         if visual_guidance > 0.0:
             null_images = torch.zeros_like(images)
             null_features, null_cls = self.encoder(null_images)
-            null_mlc_probs = torch.sigmoid(self.mlc_head(null_cls)) if self.use_mlc_conditioning else None
+            null_mlc_probs = (
+                torch.sigmoid(self.mlc_head(null_cls, null_features))
+                if self.use_mlc_conditioning
+                else None
+            )
         else:
             null_features = None
             null_mlc_probs = None

@@ -37,9 +37,10 @@ class PatchEmbedding(nn.Module):
 
 
 class TransformerEncoderLayer(nn.Module):
-    # Khối Transformer Encoder tiêu chuẩn: Self-Attention -> Add&Norm -> FFN -> Add&Norm
-    def __init__(self, d_model: int, nhead: int, dim_ff: int, dropout: float):
+    # Khối Transformer Encoder: hỗ trợ Post-LN (v1) và Pre-LN (v2 chuẩn bài báo)
+    def __init__(self, d_model: int, nhead: int, dim_ff: int, dropout: float, pre_ln: bool = False):
         super().__init__()
+        self.pre_ln = pre_ln
         self.attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout, batch_first=True)
         self.norm1 = nn.LayerNorm(d_model)
         self.ffn = nn.Sequential(
@@ -52,6 +53,17 @@ class TransformerEncoderLayer(nn.Module):
         self.norm2 = nn.LayerNorm(d_model)
 
     def forward(self, x: torch.Tensor, capture_attention: bool = False) -> torch.Tensor:
+        if self.pre_ln:
+            nx = self.norm1(x)
+            a, attention = self.attn(
+                nx, nx, nx, need_weights=capture_attention, average_attn_weights=True
+            )
+            if capture_attention:
+                self.last_attention = attention
+            x = x + a
+            x = x + self.ffn(self.norm2(x))
+            return x
+
         a, attention = self.attn(
             x,
             x,
@@ -176,6 +188,8 @@ class ViTEncoder(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
+        self.use_view_embedding = bool(getattr(cfg, "use_view_embedding", False))
+        self.use_pre_ln = bool(getattr(cfg, "use_pre_ln", False))
         adapter = _try_build_pretrained_adapter(cfg)
 
         if adapter is not None:
@@ -193,10 +207,18 @@ class ViTEncoder(nn.Module):
             self.pos_embed = nn.Parameter(torch.randn(1, self.num_patches + 1, cfg.d_model) * 0.02)
             # Các lớp Transformer Encoder xếp chồng
             self.layers = nn.ModuleList([
-                TransformerEncoderLayer(cfg.d_model, cfg.nhead, cfg.dim_feedforward, cfg.dropout)
+                TransformerEncoderLayer(
+                    cfg.d_model, cfg.nhead, cfg.dim_feedforward, cfg.dropout, pre_ln=self.use_pre_ln
+                )
                 for _ in range(cfg.num_encoder_layers)
             ])
             self.norm = nn.LayerNorm(cfg.d_model)
+
+        if self.use_view_embedding:
+            # Nhúng phân biệt góc chụp Frontal (0) và Lateral (1) trên cả regional & cls tokens
+            self.view_embed = nn.Parameter(torch.randn(1, 2, 1, cfg.d_model) * 0.02)
+        else:
+            self.view_embed = None
 
     def encode_single(self, x: torch.Tensor):
         # Trích xuất đặc trưng cho một góc chụp đơn lẻ: (B, C, H, W) -> regional (B, N, d), cls (B, d)
@@ -259,12 +281,14 @@ class ViTEncoder(nn.Module):
         images: torch.Tensor,
         img_size: int = 448,
         cross_attention: torch.Tensor = None,
+        disease_attention: torch.Tensor = None,
         return_patch_grid: bool = False,
     ):
         """
         Trích trọng số Self-Attention từ [CLS] tới lưới patch (grid_h x grid_w) ở tầng Encoder cuối,
-        triệt tiêu attention sink ở viền ngoài cùng, ưu tiên kết hợp Decoder Cross-Attention nếu có,
-        và làm mượt Gaussian nhẹ trước khi nội suy lên (img_size, img_size).
+        triệt tiêu attention sink ở viền ngoài cùng, ưu tiên kết hợp Disease-Query Spatial Attention
+        và Decoder Cross-Attention (tập trung vào vùng bệnh lý), rồi làm mượt Gaussian nhẹ
+        trước khi nội suy lên (img_size, img_size).
         """
         if images.dim() == 4:
             images = images.unsqueeze(1)
@@ -309,15 +333,31 @@ class ViTEncoder(nn.Module):
 
         patch_grid = torch.cat(heatmaps, dim=1)  # (B, V, gh, gw)
 
-        if cross_attention is not None:
-            cross = cross_attention.to(device=patch_grid.device, dtype=patch_grid.dtype)
-            if cross.dim() == 3:
-                cross = cross.unsqueeze(1)
-            if cross.size(1) == 1 and view_count > 1:
-                cross = cross.expand(-1, view_count, -1, -1)
-            if cross.shape[-2:] != patch_grid.shape[-2:]:
-                cross = F.interpolate(cross, size=patch_grid.shape[-2:], mode="bilinear", align_corners=False)
-            cross = self._suppress_border_attention(cross)
+        def _align_spatial_map(spatial: torch.Tensor) -> torch.Tensor:
+            m = spatial.to(device=patch_grid.device, dtype=patch_grid.dtype)
+            if m.dim() == 3:
+                m = m.unsqueeze(1)
+            if m.size(1) == 1 and view_count > 1:
+                m = m.expand(-1, view_count, -1, -1)
+            if m.shape[-2:] != patch_grid.shape[-2:]:
+                m = F.interpolate(m, size=patch_grid.shape[-2:], mode="bilinear", align_corners=False)
+            return self._suppress_border_attention(m)
+
+        if disease_attention is not None and cross_attention is not None:
+            disease = _align_spatial_map(disease_attention)
+            cross = _align_spatial_map(cross_attention)
+            patch_grid = (
+                0.50 * self._minmax_norm_grid(disease)
+                + 0.35 * self._minmax_norm_grid(cross)
+                + 0.15 * self._minmax_norm_grid(patch_grid)
+            )
+            patch_grid = patch_grid / patch_grid.sum(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+        elif disease_attention is not None:
+            disease = _align_spatial_map(disease_attention)
+            patch_grid = 0.75 * self._minmax_norm_grid(disease) + 0.25 * self._minmax_norm_grid(patch_grid)
+            patch_grid = patch_grid / patch_grid.sum(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
+        elif cross_attention is not None:
+            cross = _align_spatial_map(cross_attention)
             patch_grid = 0.65 * self._minmax_norm_grid(cross) + 0.35 * self._minmax_norm_grid(patch_grid)
             patch_grid = patch_grid / patch_grid.sum(dim=(-2, -1), keepdim=True).clamp_min(1e-8)
 
@@ -344,6 +384,11 @@ class ViTEncoder(nn.Module):
         regionals, clss = [], []
         for v in range(V):
             reg, cls = self.encode_single(images[:, v])
+            if self.view_embed is not None:
+                v_idx = min(v, self.view_embed.size(1) - 1)
+                ve = self.view_embed[:, v_idx]                      # (1, 1, d_model)
+                reg = reg + ve
+                cls = cls + ve.squeeze(1)
             regionals.append(reg)
             clss.append(cls)
         regional_features = torch.cat(regionals, dim=1)             # (B, V*N, d)

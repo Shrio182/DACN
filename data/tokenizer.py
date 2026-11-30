@@ -16,21 +16,36 @@ SPECIAL = [PAD, BOS, EOS, UNK]
 
 
 class SimpleTokenizer:
-    def __init__(self, vocab: dict = None):
+    def __init__(self, vocab: dict = None, keep_punct: bool = False):
         self.vocab = vocab or {}
+        self.keep_punct = keep_punct
         # Từ điển ngược chuyển từ mã ID sang từ vựng (itos: index-to-string)
         self.itos = {i: s for s, i in self.vocab.items()}
 
     @staticmethod
-    def tokenize(text: str):
-        # Tách từ giữ lại các ký tự chữ, số và từ viết tắt y tế (ví dụ: patient's, no')
-        return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", str(text).lower())
+    def clean_report_text(text: str) -> str:
+        """Làm sạch placeholder ẩn danh (xxxx, ___) và chuẩn hóa dấu câu tiếng Anh."""
+        s = str(text or "").lower()
+        s = re.sub(r"\bx{2,}\b", " ", s)
+        s = re.sub(r"_{2,}", " ", s)
+        s = re.sub(r"\s+", " ", s).strip()
+        return s
 
-    def build_vocab(self, reports, min_freq: int = 1):
+    @staticmethod
+    def tokenize(text: str, keep_punct: bool = False):
+        # Tách từ giữ lại chữ, số, từ viết tắt y tế (patient's) và tùy chọn giữ dấu câu (. ,)
+        cleaned = SimpleTokenizer.clean_report_text(text) if keep_punct else str(text).lower()
+        if keep_punct:
+            return re.findall(r"[a-z0-9]+(?:'[a-z]+)?|[.,]", cleaned)
+        return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", cleaned)
+
+    def build_vocab(self, reports, min_freq: int = 1, keep_punct: bool | None = None):
+        kp = self.keep_punct if keep_punct is None else keep_punct
+        self.keep_punct = kp
         # Đếm tần số xuất hiện của từng từ trong toàn bộ tập văn bản
         counter = Counter()
         for r in reports:
-            counter.update(self.tokenize(r))
+            counter.update(self.tokenize(r, keep_punct=kp))
         # Khởi tạo 4 token đặc biệt
         self.vocab = {s: i for i, s in enumerate(SPECIAL)}
         # Thêm các từ đạt ngưỡng tần suất tối thiểu min_freq
@@ -40,9 +55,9 @@ class SimpleTokenizer:
         self.itos = {i: s for s, i in self.vocab.items()}
         return self.vocab
 
-    def encode(self, text: str, max_len: int):
-        # Chuyển chuỗi văn bản thành danh sách ID số nguyên, kẹp bởi <bos> và <eos>
-        tokens = self.tokenize(text)[: max_len - 2]
+    def encode(self, text: str, max_len: int, keep_punct: bool | None = None):
+        kp = self.keep_punct if keep_punct is None else keep_punct
+        tokens = self.tokenize(text, keep_punct=kp)[: max_len - 2]
         ids = [self.vocab.get(t, self.vocab[UNK]) for t in tokens]
         return [self.vocab[BOS]] + ids + [self.vocab[EOS]]
 
@@ -51,7 +66,11 @@ class SimpleTokenizer:
         words = [self.itos.get(int(i), UNK) for i in ids]
         if EOS in words:
             words = words[: words.index(EOS)]
-        return " ".join(w for w in words if w not in (PAD, BOS))
+        filtered = [w for w in words if w not in (PAD, BOS)]
+        text = " ".join(filtered)
+        # Gắn dấu chấm/phẩy sát về phía trước cho tự nhiên
+        text = re.sub(r"\s+([.,])", r"\1", text)
+        return text.strip()
 
     def save(self, path: str):
         # Lưu từ điển ra file định dạng JSON
@@ -60,9 +79,12 @@ class SimpleTokenizer:
 
     @classmethod
     def load(cls, path: str):
-        # Nạp từ điển từ file JSON có sẵn
+        # Nạp từ điển từ file JSON có sẵn (hỗ trợ cả dict phẳng lẫn {"vocab": ...})
         with open(path, "r", encoding="utf-8") as f:
-            return cls(json.load(f))
+            raw = json.load(f)
+        vocab = raw.get("vocab", raw) if isinstance(raw, dict) and "vocab" in raw else raw
+        keep_punct = "." in vocab or "," in vocab
+        return cls(vocab, keep_punct=keep_punct)
 
     def __len__(self):
         return len(self.vocab)

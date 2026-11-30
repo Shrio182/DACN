@@ -8,13 +8,15 @@
 
 import torch
 import torch.nn as nn
-from .memory_layernorm import MemoryDrivenLayerNorm
+from .memory_layernorm import MemoryDrivenLayerNorm, CausalRelationalMemory
 
 
 class MemoryAugmentedDecoderLayer(nn.Module):
     # Một tầng Decoder: Causal Self-Attention -> Cross-Attention -> Feed-Forward
-    def __init__(self, d_model, nhead, dim_ff, dropout, memory_dim):
+    # Hỗ trợ cả Post-LN + static memory (v1) và Pre-LN + causal relational memory (v2)
+    def __init__(self, d_model, nhead, dim_ff, dropout, memory_dim, pre_ln: bool = False):
         super().__init__()
+        self.pre_ln = pre_ln
         self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout, batch_first=True)
         self.cross_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout, batch_first=True)
         self.ffn = nn.Sequential(
@@ -28,9 +30,35 @@ class MemoryAugmentedDecoderLayer(nn.Module):
         self.norm2 = MemoryDrivenLayerNorm(d_model, memory_dim)
         self.norm3 = MemoryDrivenLayerNorm(d_model, memory_dim)
 
-    def forward(self, x, memory, causal_mask, capture_cross_attn: bool = False):
+    def forward(
+        self,
+        x,
+        memory,
+        causal_mask,
+        capture_cross_attn: bool = False,
+        memory_state: torch.Tensor | None = None,
+    ):
+        if self.pre_ln:
+            nx = self.norm1(x, memory_state)
+            a, _ = self.self_attn(nx, nx, nx, attn_mask=causal_mask, need_weights=False)
+            x = x + a
+
+            nx = self.norm2(x, memory_state)
+            a, cross_w = self.cross_attn(
+                nx,
+                memory,
+                memory,
+                need_weights=capture_cross_attn,
+                average_attn_weights=True,
+            )
+            if capture_cross_attn:
+                self.last_cross_attention = cross_w
+            x = x + a
+            x = x + self.ffn(self.norm3(x, memory_state))
+            return x
+
         a, _ = self.self_attn(x, x, x, attn_mask=causal_mask, need_weights=False)
-        x = self.norm1(x + a)
+        x = self.norm1(x + a, memory_state)
 
         a, cross_w = self.cross_attn(
             x,
@@ -41,8 +69,8 @@ class MemoryAugmentedDecoderLayer(nn.Module):
         )
         if capture_cross_attn:
             self.last_cross_attention = cross_w
-        x = self.norm2(x + a)
-        x = self.norm3(x + self.ffn(x))
+        x = self.norm2(x + a, memory_state)
+        x = self.norm3(x + self.ffn(x), memory_state)
         return x
 
 
@@ -51,14 +79,27 @@ class MemoryAugmentedDecoder(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
+        self.use_pre_ln = bool(getattr(cfg, "use_pre_ln", False))
+        self.use_relational_memory = bool(getattr(cfg, "use_relational_memory", False))
         self.token_embed = nn.Embedding(cfg.vocab_size, cfg.d_model, padding_idx=cfg.pad_idx)
         self.pos_embed = nn.Parameter(torch.randn(1, cfg.max_seq_len, cfg.d_model) * 0.02)
         self.layers = nn.ModuleList([
             MemoryAugmentedDecoderLayer(
-                cfg.d_model, cfg.nhead, cfg.dim_feedforward, cfg.dropout, cfg.memory_dim
+                cfg.d_model,
+                cfg.nhead,
+                cfg.dim_feedforward,
+                cfg.dropout,
+                cfg.memory_dim,
+                pre_ln=self.use_pre_ln,
             )
             for _ in range(cfg.num_decoder_layers)
         ])
+        if self.use_relational_memory:
+            self.rel_memory = CausalRelationalMemory(
+                cfg.d_model, cfg.memory_dim, nhead=min(4, cfg.nhead)
+            )
+        else:
+            self.rel_memory = None
         self.final_norm = MemoryDrivenLayerNorm(cfg.d_model, cfg.memory_dim)
         self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size)
 
@@ -111,17 +152,24 @@ class MemoryAugmentedDecoder(nn.Module):
         x = self.token_embed(tgt_ids) + self.pos_embed[:, :T, :]
         mask = self._causal_mask(T, x.device)
         memory_cond = self.build_conditioned_memory(memory, mlc_probs)
+        memory_state = self.rel_memory(x, mask) if self.rel_memory is not None else None
 
         layer_outs = []
         cross_attns = []
         for layer in self.layers:
-            x = layer(x, memory_cond, mask, capture_cross_attn=return_cross_attn)
+            x = layer(
+                x,
+                memory_cond,
+                mask,
+                capture_cross_attn=return_cross_attn,
+                memory_state=memory_state,
+            )
             layer_outs.append(x)
             if return_cross_attn:
                 cross_attns.append(layer.last_cross_attention)
 
         x_avg = torch.stack(layer_outs, dim=0).mean(dim=0)
-        x = self.final_norm(x_avg)
+        x = self.final_norm(x_avg, memory_state)
         logits = self.lm_head(x)
         txt_features = x
         if return_cross_attn:

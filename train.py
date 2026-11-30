@@ -1,31 +1,39 @@
 # train.py
-# Vòng lặp huấn luyện mô hình Multicriteria Transformer trên dữ liệu IU-Xray.
-# Đặc điểm luồng huấn luyện:
-# - Chia 2 nhóm learning rate riêng biệt: 5e-5 cho Vision Encoder và 1e-4 cho Decoder + Heads.
-# - Hỗ trợ Mixed Precision (AMP) giúp tiết kiệm VRAM và tăng tốc độ tính toán.
-# - Hỗ trợ tích lũy gradient (Gradient Accumulation) mô phỏng batch size lớn.
-# - Tự động đánh giá điểm CIDEr trên tập Validation sau mỗi Epoch.
-# - Cơ chế Early Stopping dừng sớm nếu điểm CIDEr không cải thiện sau N epochs (mặc định: 5).
-# - Lưu checkpoint tốt nhất tại checkpoints/best.pt và ghi lịch sử loss ra logs/train_log.csv.
+# Vòng lặp huấn luyện Multicriteria Transformer (hỗ trợ cả v1 lẫn kiến trúc tái cấu trúc v2).
+# Tính năng chính:
+# - Chế độ --arch v2: patch 16x16, Pre-LN, View Embedding, Disease-Query MLC,
+#   Causal Relational Memory, Region-Token ITM, MLC Conditioning & Asymmetric Loss.
+# - Hỗ trợ huấn luyện 2 giai đoạn:
+#   + --stage pretrain_mlc : Tiền huấn luyện Encoder + Disease-Query MLC để khóa vùng bệnh.
+#   + --stage finetune     : Nạp trọng số Stage 1 qua --init_ckpt rồi fine-tune toàn bộ 3 loss.
+#   + --stage joint        : Huấn luyện đồng thời cả 3 loss từ đầu.
+# - AdamW + Linear Warmup + Cosine Annealing LR + WeightedRandomSampler cho ca có bệnh.
+# - Đánh giá kép trên tập Validation: CIDEr-D + MLC Macro-F1 (lưu checkpoint kèm model_config).
 
-import os
-import csv
-import time
 import argparse
+import csv
+import json
+import math
+import os
+import shutil
+import time
+from collections import Counter
+from dataclasses import asdict
+
+import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from config import ModelConfig, TrainConfig
-from model.full_model import MulticriteriaTransformer
-from data.tokenizer import SimpleTokenizer, BOS, EOS
 from data.iu_xray_dataset import IUXrayDataset
+from data.tokenizer import BOS, EOS, SimpleTokenizer
+from model.full_model import MulticriteriaTransformer
 
 
 def build_optimizer(model, tcfg):
-    # Thiết lập bộ tối ưu Adam với 2 nhóm learning rate riêng theo bài báo
     encoder_params = list(model.encoder.parameters())
     rest_params = [p for n, p in model.named_parameters() if not n.startswith("encoder.")]
-    return torch.optim.Adam(
+    return torch.optim.AdamW(
         [
             {"params": encoder_params, "lr": tcfg.lr_encoder},
             {"params": rest_params, "lr": tcfg.lr_rest},
@@ -34,8 +42,24 @@ def build_optimizer(model, tcfg):
     )
 
 
+def build_scheduler(optimizer, tcfg):
+    if not getattr(tcfg, "use_cosine_lr", False):
+        return None
+    total_epochs = max(1, tcfg.epochs)
+    warmup = min(getattr(tcfg, "warmup_epochs", 2), max(0, total_epochs - 1))
+    min_ratio = getattr(tcfg, "min_lr_ratio", 0.05)
+
+    def lr_lambda(epoch: int) -> float:
+        if warmup > 0 and epoch < warmup:
+            return float(epoch + 1) / float(warmup)
+        progress = float(epoch - warmup) / float(max(1, total_epochs - warmup))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_ratio + (1.0 - min_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
 def maybe_preprocess(data_dir):
-    # Tự động kích hoạt tiền xử lý dữ liệu nếu chưa phát hiện các file processed
     if not os.path.exists(os.path.join(data_dir, "processed_train.json")):
         from data.preprocess_iu_xray import main as preprocess_main
         import sys
@@ -43,89 +67,207 @@ def maybe_preprocess(data_dir):
         preprocess_main()
 
 
-def evaluate_cider_on_val(model, val_loader, tokenizer, device):
-    # Đánh giá chất lượng báo cáo sinh ra trên tập Validation
+def _compute_cider_pure_python(gts: dict[int, list[str]], res: dict[int, list[str]]) -> float:
+    """Tính CIDEr-D (1..4-gram TF-IDF cosine) thuần Python khi môi trường không có pycocoevalcap."""
+    def ngrams(tokens: list[str], n: int) -> Counter:
+        return Counter(tuple(tokens[i : i + n]) for i in range(len(tokens) - n + 1))
+
+    n_docs = max(len(gts), 1)
+    df = [Counter() for _ in range(4)]
+    gt_tokens_map = {}
+    res_tokens_map = {}
+
+    for idx in gts:
+        gt_toks = gts[idx][0].split()
+        res_toks = res[idx][0].split()
+        gt_tokens_map[idx] = gt_toks
+        res_tokens_map[idx] = res_toks
+        for n in range(1, 5):
+            for ng in set(ngrams(gt_toks, n).keys()):
+                df[n - 1][ng] += 1
+
+    def vec_and_norm(tokens: list[str], n: int):
+        counts = ngrams(tokens, n)
+        vec = {}
+        norm_sq = 0.0
+        for ng, c in counts.items():
+            idf = math.log((n_docs + 1.0) / (df[n - 1].get(ng, 0) + 1.0))
+            val = float(c) * idf
+            vec[ng] = val
+            norm_sq += val * val
+        return vec, math.sqrt(norm_sq)
+
+    scores = []
+    for idx in gts:
+        gt_t = gt_tokens_map[idx]
+        res_t = res_tokens_map[idx]
+        s_n = 0.0
+        for n in range(1, 5):
+            v_g, n_g = vec_and_norm(gt_t, n)
+            v_r, n_r = vec_and_norm(res_t, n)
+            if n_g > 0 and n_r > 0:
+                dot = sum(v_r[k] * v_g.get(k, 0.0) for k in v_r)
+                cos = dot / (n_g * n_r)
+                # Gaussian length penalty (sigma=6) như CIDEr-D
+                diff = abs(len(res_t) - len(gt_t))
+                bp = math.exp(-(diff * diff) / (2.0 * 36.0))
+                s_n += 10.0 * cos * bp
+        scores.append(s_n / 4.0)
+    return float(sum(scores) / max(len(scores), 1))
+
+
+def compute_macro_f1(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 0.4, exclude_last_no_finding: bool = True) -> float:
+    if y_true.size == 0:
+        return 0.0
+    cols = y_true.shape[1] - 1 if (exclude_last_no_finding and y_true.shape[1] == 14) else y_true.shape[1]
+    f1s = []
+    for c in range(cols):
+        yt = y_true[:, c] > 0.5
+        yp = y_prob[:, c] >= threshold
+        if not yt.any() and not yp.any():
+            continue
+        tp = float(np.logical_and(yt, yp).sum())
+        fp = float(np.logical_and(~yt, yp).sum())
+        fn = float(np.logical_and(yt, ~yp).sum())
+        denom = 2.0 * tp + fp + fn
+        f1s.append((2.0 * tp / denom) if denom > 0 else 0.0)
+    return float(np.mean(f1s)) if f1s else 0.0
+
+
+@torch.no_grad()
+def evaluate_on_val(model, val_loader, tokenizer, device, stage: str = "joint", max_val_batches: int = 0):
     model.eval()
     bos_idx = tokenizer.vocab[BOS]
     eos_idx = tokenizer.vocab[EOS]
 
-    gts = {}  # Ground-truth tham chiếu
-    res = {}  # Báo cáo mô hình sinh ra
+    gts, res = {}, {}
+    all_targets, all_probs = [], []
     idx = 0
-    with torch.no_grad():
-        for images, report_ids, _ in val_loader:
-            images = images.to(device)
-            out_ids = model.generate(images, bos_idx, eos_idx)
+
+    for b_idx, (images, report_ids, mlc_labels) in enumerate(val_loader):
+        if max_val_batches > 0 and b_idx >= max_val_batches:
+            break
+        images = images.to(device)
+        probs = model.predict_mlc(images)
+        all_probs.append(probs.cpu().numpy())
+        all_targets.append(mlc_labels.numpy())
+
+        if stage != "pretrain_mlc":
+            out_ids = model.generate(
+                images, bos_idx, eos_idx, beam_size=1, visual_guidance=0.5, repetition_penalty=1.2
+            )
             for i in range(out_ids.size(0)):
-                gen_text = tokenizer.decode(out_ids[i].tolist())
-                ref_text = tokenizer.decode(report_ids[i].tolist())
-                gts[idx] = [ref_text]
-                res[idx] = [gen_text]
+                gts[idx] = [tokenizer.decode(report_ids[i].tolist())]
+                res[idx] = [tokenizer.decode(out_ids[i].tolist())]
                 idx += 1
 
-    # Nạp động module pycocoevalcap nếu có trong môi trường (tránh phụ thuộc cứng và không gây lỗi thiếu thư viện)
-    try:
-        import importlib
-        cider_module = importlib.import_module("pycocoevalcap.cider.cider")
-        cider_scorer = cider_module.Cider()
-        score, _ = cider_scorer.compute_score(gts, res)
-        return float(score)
-    except Exception:
-        # Nếu môi trường không cài pycocoevalcap, tự động tính độ tương đồng từ vựng n-gram thuần túy
-        total_overlap = 0.0
-        for i in range(idx):
-            gen_words = set(res[i][0].split())
-            ref_words = set(gts[i][0].split())
-            if gen_words and ref_words:
-                total_overlap += len(gen_words & ref_words) / len(gen_words)
-        return total_overlap / max(idx, 1)
+    y_true = np.concatenate(all_targets, axis=0) if all_targets else np.zeros((0, 1))
+    y_prob = np.concatenate(all_probs, axis=0) if all_probs else np.zeros((0, 1))
+    val_mlc_f1 = compute_macro_f1(y_true, y_prob)
+
+    val_cider = 0.0
+    if stage != "pretrain_mlc" and idx > 0:
+        try:
+            import importlib
+            cider_module = importlib.import_module("pycocoevalcap.cider.cider")
+            score, _ = cider_module.Cider().compute_score(gts, res)
+            val_cider = float(score)
+        except Exception:
+            val_cider = _compute_cider_pure_python(gts, res)
+
+    return val_cider, val_mlc_f1
+
+
+def _build_weighted_sampler(ds: IUXrayDataset) -> WeightedRandomSampler:
+    """Ưu tiên lấy mẫu nhiều hơn các ca có bệnh lý hiếm (12 nhãn bệnh đầu dương tính)."""
+    weights = []
+    for item in ds.items:
+        lbls = item.get("mlc_labels", [])
+        n_pos = sum(1 for v in lbls[:-1] if v > 0.5) if len(lbls) == 14 else sum(1 for v in lbls if v > 0.5)
+        weights.append(1.0 + 1.5 * min(n_pos, 3))
+    return WeightedRandomSampler(weights, num_samples=len(weights), replacement=True)
+
+
+def _save_checkpoint(path: str, model: MulticriteriaTransformer, mcfg: ModelConfig, epoch: int, cider: float, f1: float, score: float):
+    torch.save(
+        {
+            "model_state_dict": model.state_dict(),
+            "model_config": asdict(mcfg),
+            "epoch": epoch,
+            "val_cider": cider,
+            "val_mlc_f1": f1,
+            "combined_score": score,
+        },
+        path,
+    )
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data_dir", required=True, help="Thư mục chứa IU-Xray đã tiền xử lý")
-    ap.add_argument("--epochs", type=int, default=None, help="Số epoch huấn luyện")
-    ap.add_argument("--batch_size", type=int, default=None, help="Batch size thực trên GPU")
-    ap.add_argument("--accum_steps", type=int, default=1, help="Số bước tích lũy gradient")
-    ap.add_argument("--amp", action="store_true", help="Bật chế độ tính toán số thực nửa chính xác (AMP)")
-    ap.add_argument("--patience", type=int, default=5, help="Số epoch kiên nhẫn cho Early Stopping")
+    ap.add_argument("--data_dir", required=True, help="Thư mục dữ liệu đã tiền xử lý")
+    ap.add_argument("--output_dir", default=".", help="Thư mục lưu checkpoints/ và logs/")
+    ap.add_argument("--arch", choices=["v1", "v2"], default="v2", help="Kiến trúc v1 (chuẩn cũ) hoặc v2 (tái cấu trúc)")
+    ap.add_argument("--backbone", default="vit", help="vit | biomedclip | timm:<name>")
+    ap.add_argument("--patch_size", type=int, default=None, help="Ghi đè patch_size (16 hoặc 32)")
+    ap.add_argument("--stage", choices=["joint", "pretrain_mlc", "finetune"], default="joint")
+    ap.add_argument("--init_ckpt", default="", help="Checkpoint Stage 1 để khởi tạo cho Stage 2 finetune")
+    ap.add_argument("--epochs", type=int, default=None)
+    ap.add_argument("--batch_size", type=int, default=None)
+    ap.add_argument("--accum_steps", type=int, default=1)
+    ap.add_argument("--num_workers", type=int, default=2)
+    ap.add_argument("--amp", action="store_true")
+    ap.add_argument("--patience", type=int, default=6)
+    ap.add_argument("--max_val_batches", type=int, default=0, help="Giới hạn số batch val khi tập val lớn (0 = toàn bộ)")
+    ap.add_argument("--no_weighted_sampler", action="store_true")
     args = ap.parse_args()
 
-    mcfg, tcfg = ModelConfig(), TrainConfig()
+    tcfg = TrainConfig()
+    mcfg = ModelConfig.v2_unified() if args.arch == "v2" else ModelConfig()
+    if args.backbone and args.backbone != "vit":
+        mcfg.encoder_backbone = args.backbone
+        mcfg.encoder_pretrained = True
+    if args.patch_size:
+        mcfg.patch_size = args.patch_size
     if args.epochs:
         tcfg.epochs = args.epochs
     if args.batch_size:
         tcfg.batch_size = args.batch_size
+    if args.no_weighted_sampler:
+        tcfg.use_weighted_sampler = False
 
     maybe_preprocess(args.data_dir)
-    tokenizer = SimpleTokenizer.load(os.path.join(args.data_dir, "vocab.json"))
+    vocab_path = os.path.join(args.data_dir, "vocab.json")
+    tokenizer = SimpleTokenizer.load(vocab_path)
     mcfg.vocab_size = len(tokenizer)
-    mcfg.pad_idx = 0
+    mcfg.pad_idx = tokenizer.vocab.get("<pad>", 0)
     mcfg.use_paired_views = True
 
-    # Nạp số lượng nhãn MeSH từ file cấu hình
-    mesh_labels_path = os.path.join(args.data_dir, "mesh_labels.json")
-    if os.path.exists(mesh_labels_path):
-        import json
-        with open(mesh_labels_path, "r", encoding="utf-8") as f:
-            mesh_info = json.load(f)
-        mcfg.num_mlc_labels = mesh_info["num_labels"]
-        print(f"Nhãn bệnh lý MLC: {mcfg.num_mlc_labels} lớp (MeSH root tags)")
+    for lbl_file in ("chexpert_labels.json", "mesh_labels.json"):
+        p = os.path.join(args.data_dir, lbl_file)
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                mcfg.num_mlc_labels = int(json.load(f)["num_labels"])
+            break
 
-    # Nạp bảng trọng số từ vựng TF-IDF
     term_weight_table = torch.load(os.path.join(args.data_dir, "term_weights.pt"), weights_only=True)
 
-    # Chuẩn bị dữ liệu huấn luyện
-    ds = IUXrayDataset(
+    train_ds = IUXrayDataset(
         os.path.join(args.data_dir, "processed_train.json"),
         image_root=args.data_dir,
         max_len=mcfg.max_seq_len,
         img_size=mcfg.img_size,
+        augment=(args.arch == "v2"),
     )
-    train_loader = DataLoader(ds, batch_size=tcfg.batch_size, shuffle=True, num_workers=0)
-    print(f"Tập huấn luyện: {len(ds)} mẫu, kích thước từ điển = {mcfg.vocab_size}")
+    sampler = _build_weighted_sampler(train_ds) if tcfg.use_weighted_sampler else None
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=tcfg.batch_size,
+        shuffle=(sampler is None),
+        sampler=sampler,
+        num_workers=args.num_workers,
+        pin_memory=torch.cuda.is_available(),
+    )
 
-    # Chuẩn bị dữ liệu kiểm định
     val_loader = None
     val_json = os.path.join(args.data_dir, "processed_val.json")
     if os.path.exists(val_json):
@@ -134,55 +276,76 @@ def main():
             image_root=args.data_dir,
             max_len=mcfg.max_seq_len,
             img_size=mcfg.img_size,
+            augment=False,
         )
-        val_loader = DataLoader(val_ds, batch_size=tcfg.batch_size, shuffle=False, num_workers=0)
-        print(f"Tập kiểm định: {len(val_ds)} mẫu (dùng cho Early Stopping)")
+        val_loader = DataLoader(
+            val_ds,
+            batch_size=tcfg.batch_size,
+            shuffle=False,
+            num_workers=args.num_workers,
+            pin_memory=torch.cuda.is_available(),
+        )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = args.amp and torch.cuda.is_available()
-    print(f"Thiết bị hoạt động: {device} | AMP: {use_amp} | Effective batch = {tcfg.batch_size * args.accum_steps}")
+    print(f"[Config] arch={args.arch} | stage={args.stage} | backbone={mcfg.encoder_backbone} | patch={mcfg.patch_size} | mlc={mcfg.mlc_head_type} ({mcfg.num_mlc_labels}) | itm={mcfg.itm_mode}")
+    print(f"[Data] train={len(train_ds)} | val={len(val_loader.dataset) if val_loader else 0} | vocab={mcfg.vocab_size} | device={device}")
 
-    # Khởi tạo mô hình và bộ tối ưu
     model = MulticriteriaTransformer(mcfg, tcfg).to(device)
+    if args.init_ckpt and os.path.isfile(args.init_ckpt):
+        ckpt = torch.load(args.init_ckpt, map_location="cpu", weights_only=False)
+        state = ckpt.get("model_state_dict", ckpt.get("state_dict", ckpt))
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        print(f"[Init Ckpt] Đã nạp {args.init_ckpt} (missing={len(missing)}, unexpected={len(unexpected)})")
+
     optimizer = build_optimizer(model, tcfg)
+    scheduler = build_scheduler(optimizer, tcfg)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     term_weight_table = term_weight_table.to(device)
 
-    # Chuẩn bị thư mục và file ghi nhật ký huấn luyện
-    os.makedirs("logs", exist_ok=True)
-    os.makedirs("checkpoints", exist_ok=True)
-    log_path = "logs/train_log.csv"
+    ckpt_dir = os.path.join(args.output_dir, "checkpoints")
+    log_dir = os.path.join(args.output_dir, "logs")
+    os.makedirs(ckpt_dir, exist_ok=True)
+    os.makedirs(log_dir, exist_ok=True)
+    shutil.copyfile(vocab_path, os.path.join(ckpt_dir, "vocab_unified.json"))
+
+    log_path = os.path.join(log_dir, "train_log.csv")
     log_file = open(log_path, "w", newline="", encoding="utf-8")
     log_writer = csv.writer(log_file)
-    log_writer.writerow(["epoch", "step", "rg", "mlc", "itm", "w_itm", "total", "val_cider", "time_sec"])
+    log_writer.writerow(["epoch", "avg_loss", "val_cider", "val_mlc_f1", "score", "lr_rest", "time_sec"])
     log_file.flush()
 
-    best_cider = -1.0
+    best_score = -1.0
     patience_counter = 0
 
-    # Vòng lặp chính qua các Epoch
     for epoch in range(tcfg.epochs):
         model.train()
         optimizer.zero_grad()
         epoch_start = time.time()
         epoch_loss_sum = 0.0
         epoch_steps = 0
+        # Scheduled ground-truth MLC conditioning ở vài epoch đầu giai đoạn joint/finetune
+        gt_ratio = max(0.0, 0.5 * (1.0 - epoch / max(1, min(5, tcfg.epochs)))) if args.stage != "pretrain_mlc" else 0.0
 
         for step, (images, report_ids, mlc_labels) in enumerate(train_loader):
-            images = images.to(device)
-            report_ids = report_ids.to(device)
-            mlc_labels = mlc_labels.to(device)
+            images = images.to(device, non_blocking=True)
+            report_ids = report_ids.to(device, non_blocking=True)
+            mlc_labels = mlc_labels.to(device, non_blocking=True)
 
             with torch.autocast("cuda", enabled=use_amp):
-                loss, loss_dict = model(images, report_ids, mlc_labels, term_weight_table)
+                if args.stage == "pretrain_mlc":
+                    loss, loss_dict, _ = model.forward_mlc_only(images, mlc_labels)
+                else:
+                    loss, loss_dict = model(
+                        images, report_ids, mlc_labels, term_weight_table, use_gt_mlc_ratio=gt_ratio
+                    )
                 loss = loss / args.accum_steps
 
             scaler.scale(loss).backward()
 
-            # Cập nhật trọng số theo chu kỳ tích lũy gradient
-            if (step + 1) % args.accum_steps == 0:
+            if (step + 1) % args.accum_steps == 0 or (step + 1) == len(train_loader):
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=tcfg.grad_clip)
                 scaler.step(optimizer)
                 scaler.update()
                 optimizer.zero_grad()
@@ -190,42 +353,46 @@ def main():
             epoch_loss_sum += loss_dict["total"]
             epoch_steps += 1
 
-            if step % 10 == 0:
-                print(f"[Epoch {epoch:02d} Step {step:04d}] " +
+            if step % 50 == 0:
+                print(f"[Epoch {epoch:02d} Step {step:04d}/{len(train_loader)}] " +
                       "  ".join(f"{k}={v:.4f}" for k, v in loss_dict.items()))
+
+        if scheduler is not None:
+            scheduler.step()
 
         epoch_time = time.time() - epoch_start
         avg_loss = epoch_loss_sum / max(epoch_steps, 1)
+        cur_lr = optimizer.param_groups[-1]["lr"]
 
-        # Đánh giá điểm CIDEr sau mỗi epoch
-        val_cider = 0.0
-        if val_loader is not None and tokenizer is not None:
-            print(f"[Epoch {epoch:02d}] Đang đánh giá CIDEr trên tập val...")
-            val_cider = evaluate_cider_on_val(model, val_loader, tokenizer, device)
-            print(f"[Epoch {epoch:02d}] Val CIDEr = {val_cider:.4f} | Avg loss = {avg_loss:.4f} | Thời gian = {epoch_time:.1f}s")
+        val_cider, val_mlc_f1 = 0.0, 0.0
+        if val_loader is not None:
+            val_cider, val_mlc_f1 = evaluate_on_val(
+                model, val_loader, tokenizer, device, stage=args.stage, max_val_batches=args.max_val_batches
+            )
 
-            # Lưu checkpoint tốt nhất và kiểm tra Early Stopping
-            if val_cider > best_cider:
-                best_cider = val_cider
-                patience_counter = 0
-                torch.save(model.state_dict(), "checkpoints/best.pt")
-                print(f"  ↑ Kỷ lục mới: CIDEr = {best_cider:.4f} -> Đã lưu checkpoints/best.pt")
-            else:
-                patience_counter += 1
-                print(f"  CIDEr không cải thiện ({patience_counter}/{args.patience})")
-                if patience_counter >= args.patience:
-                    print(f"Dừng sớm (Early Stopping) tại epoch {epoch} do không tăng sau {args.patience} epochs.")
-                    log_writer.writerow([epoch, "end", "", "", "", "", avg_loss, val_cider, f"{epoch_time:.1f}"])
-                    log_file.flush()
-                    break
-
-        torch.save(model.state_dict(), f"checkpoints/epoch{epoch:02d}.pt")
-        log_writer.writerow([epoch, "end", "", "", "", "", f"{avg_loss:.4f}", f"{val_cider:.4f}", f"{epoch_time:.1f}"])
+        score = val_mlc_f1 if args.stage == "pretrain_mlc" else (0.5 * val_cider + 0.5 * val_mlc_f1)
+        print(
+            f"[Epoch {epoch:02d}] Loss={avg_loss:.4f} | Val CIDEr={val_cider:.4f} | "
+            f"Val MLC-F1={val_mlc_f1:.4f} | Score={score:.4f} | LR={cur_lr:.2e} | {epoch_time:.1f}s"
+        )
+        log_writer.writerow([epoch, f"{avg_loss:.4f}", f"{val_cider:.4f}", f"{val_mlc_f1:.4f}", f"{score:.4f}", f"{cur_lr:.6f}", f"{epoch_time:.1f}"])
         log_file.flush()
 
+        _save_checkpoint(os.path.join(ckpt_dir, "last.pt"), model, mcfg, epoch, val_cider, val_mlc_f1, score)
+        if score > best_score:
+            best_score = score
+            patience_counter = 0
+            best_path = os.path.join(ckpt_dir, "best_unified.pt" if args.arch == "v2" else "best.pt")
+            _save_checkpoint(best_path, model, mcfg, epoch, val_cider, val_mlc_f1, score)
+            print(f"  ↑ Kỷ lục mới (score={best_score:.4f}) -> Đã lưu {best_path}")
+        else:
+            patience_counter += 1
+            if patience_counter >= args.patience:
+                print(f"Dừng sớm (Early Stopping) tại epoch {epoch} sau {args.patience} epochs không cải thiện.")
+                break
+
     log_file.close()
-    print(f"\nHuấn luyện kết thúc. Điểm CIDEr cao nhất: {best_cider:.4f}")
-    print(f"Mô hình tối ưu lưu tại: checkpoints/best.pt")
+    print(f"\nHuấn luyện hoàn tất. Best combined score = {best_score:.4f}")
 
 
 if __name__ == "__main__":

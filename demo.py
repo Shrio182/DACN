@@ -68,10 +68,10 @@ _MESH_TO_CORE_MAP = {
     7: ["atelectasis", "pulmonary atelectasis", "hypoinflation"],
     8: ["pneumothorax"],
     9: ["pleural effusion", "pleura"],
-    10: ["pleura"],
-    11: ["pulmonary fibroses", "cicatrix"],
-    12: ["fractures, bone"],
-    13: ["catheters, indwelling", "surgical instruments", "sternotomy", "wire"],
+    10: ["pleura", "pulmonary fibroses", "cicatrix"],
+    11: ["fractures, bone"],
+    12: ["catheters, indwelling", "surgical instruments", "sternotomy", "wire"],
+    13: ["normal"],
 }
 
 _PATHOLOGY_KEYWORDS = {
@@ -85,10 +85,10 @@ _PATHOLOGY_KEYWORDS = {
     7: ["atelectasis", "atelectatic", "collapse"],
     8: ["pneumothorax"],
     9: ["effusion", "pleural effusion", "pleural fluid"],
-    10: ["pleural thickening", "apical thickening"],
-    11: ["fibrosis", "fibrotic", "interstitial", "scarring"],
-    12: ["fracture", "fractures", "broken rib"],
-    13: ["clips", "wires", "sternotomy", "catheter", "tubes", "pacemaker", "hardware", "surgical"],
+    10: ["pleural thickening", "apical thickening", "fibrosis", "fibrotic", "scarring"],
+    11: ["fracture", "fractures", "broken rib"],
+    12: ["clips", "wires", "sternotomy", "catheter", "tubes", "pacemaker", "hardware", "surgical"],
+    13: [],
 }
 
 
@@ -411,7 +411,13 @@ def _load_single_model(key: str, cfg: dict, device: torch.device) -> dict:
 
         # Auto-detect v1/v2 architecture fields from saved config or state_dict shapes
         if isinstance(saved_mcfg, dict):
-            for attr in ("img_size", "patch_size", "d_model", "nhead", "num_encoder_layers", "num_decoder_layers", "dim_feedforward", "max_seq_len", "memory_dim", "use_mlc_conditioning", "num_disease_prompts", "encoder_backbone", "encoder_pretrained"):
+            for attr in (
+                "img_size", "patch_size", "d_model", "nhead", "num_encoder_layers",
+                "num_decoder_layers", "dim_feedforward", "max_seq_len", "memory_dim",
+                "use_mlc_conditioning", "num_disease_prompts", "encoder_backbone",
+                "encoder_pretrained", "use_view_embedding", "use_pre_ln",
+                "mlc_head_type", "use_relational_memory", "itm_mode", "loss_mlc_type",
+            ):
                 if attr in saved_mcfg:
                     setattr(mcfg, attr, saved_mcfg[attr])
 
@@ -427,6 +433,14 @@ def _load_single_model(key: str, cfg: dict, device: torch.device) -> dict:
                 mcfg.patch_size = 16
             elif patch_in == 32 * 32 * mcfg.in_channels:
                 mcfg.patch_size = 32
+
+        if "encoder.view_embed" in state:
+            mcfg.use_view_embedding = True
+        if "mlc_head.disease_queries" in state:
+            mcfg.mlc_head_type = "disease_query"
+            mcfg.num_mlc_labels = int(state["mlc_head.disease_queries"].shape[1])
+        if any("rel_memory" in k for k in state):
+            mcfg.use_relational_memory = True
 
         if any("mlc_proj" in k for k in state):
             mcfg.use_mlc_conditioning = True
@@ -671,17 +685,33 @@ def select_best_report(
     return scored[0][1], scored[0][2]
 
 
-# ─── NATURAL ATTENTION HEATMAP (BORDER-SUPPRESSED + DECODER CROSS-ATTENTION) ────
+# ─── NATURAL ATTENTION HEATMAP (DISEASE-QUERY + PATHOLOGY CROSS-ATTENTION) ─────
+_PATHOLOGY_TOKEN_SET = {
+    w
+    for kws in _PATHOLOGY_KEYWORDS.values()
+    for kw in kws
+    for w in kw.split()
+} | {
+    "cardiomegaly", "effusion", "pneumothorax", "pneumonia", "edema",
+    "consolidation", "atelectasis", "opacity", "opacities", "nodule",
+    "granuloma", "fracture", "emphysema", "congestion", "infiltrate",
+    "enlarged", "widened", "blunting", "thickening", "scarring", "fibrosis",
+    "catheter", "pacemaker", "sternotomy", "tortuous", "calcification",
+}
+_NEG_WORDS = {"no", "not", "without", "nor", "negative", "clear", "free", "normal", "unremarkable"}
+
+
 @torch.no_grad()
 def _extract_decoder_cross_attention(
     model,
     images: torch.Tensor,
     token_ids: torch.Tensor,
     special_ids: tuple[int, ...] = (),
+    id2word: dict[int, str] | None = None,
 ) -> torch.Tensor | None:
     """
-    Extract averaged Decoder Cross-Attention over Frontal spatial patches (grid_h x grid_w)
-    from the generated report tokens (supports 14x14, 28x28, and MLC-conditioned memory).
+    Extract pathology-weighted Decoder Cross-Attention over Frontal spatial patches
+    (supports 14x14, 28x28, MLC-conditioned memory, and token-level disease weighting).
     """
     if token_ids is None or token_ids.numel() == 0:
         return None
@@ -715,6 +745,34 @@ def _extract_decoder_cross_attention(
     valid_mask = torch.ones_like(tgt_ids, dtype=torch.bool)
     for sid in special_ids:
         valid_mask &= tgt_ids != sid
+
+    if id2word is not None and valid_mask.any():
+        toks = tgt_ids[0].tolist()
+        weights = []
+        recent_neg = False
+        for t_idx, tid in enumerate(toks):
+            if not valid_mask[0, t_idx]:
+                weights.append(0.0)
+                continue
+            w_str = id2word.get(tid, "").lower()
+            if w_str in (".", ",", ";"):
+                recent_neg = False
+                weights.append(0.05)
+                continue
+            if w_str in _NEG_WORDS:
+                recent_neg = True
+                weights.append(0.15)
+                continue
+            if w_str in _PATHOLOGY_TOKEN_SET and not recent_neg:
+                weights.append(3.5)
+            else:
+                weights.append(0.4)
+        w_t = torch.tensor(weights, device=cross_mean.device, dtype=cross_mean.dtype)
+        if w_t.sum() > 0:
+            w_t = w_t / w_t.sum()
+            token_avg = (cross_mean[0] * w_t.unsqueeze(1)).sum(dim=0)
+            return token_avg.reshape(1, 1, gh, gw)
+
     if valid_mask.any():
         token_avg = cross_mean[0, valid_mask[0]].mean(dim=0)
     else:
@@ -731,12 +789,13 @@ def create_attention_overlay(
     lateral_tensor: torch.Tensor | None,
     token_ids: torch.Tensor | None = None,
     special_ids: tuple[int, ...] = (),
+    id2word: dict[int, str] | None = None,
 ) -> Image.Image:
     """
-    Generate natural thermal attention overlay over the Frontal radiograph:
+    Generate natural disease-grounded thermal attention overlay over the Frontal radiograph:
+    - Combines Disease-Query Spatial Attention (v2), Pathology-Weighted Decoder Cross-Attention, and ViT [CLS] attention
     - Suppresses ViT outer border attention sinks (1-cell perimeter)
-    - Prioritizes Decoder Cross-Attention combined with ViT [CLS] attention
-    - Smooths with Gaussian blur before/after interpolation & uses soft alpha blending
+    - Scales thermal opacity by disease detection confidence so normal cases don't show harsh false-positive hotspots
     """
     frontal = frontal_tensor.to(device)
     if lateral_tensor is not None:
@@ -746,11 +805,24 @@ def create_attention_overlay(
         images = torch.stack([frontal.squeeze(0), frontal.squeeze(0)], dim=0).unsqueeze(0)
 
     cross_grid = _extract_decoder_cross_attention(
-        model, images, token_ids, special_ids=special_ids
+        model, images, token_ids, special_ids=special_ids, id2word=id2word
     )
-    heatmaps = model.encoder.get_attention_heatmap(
-        images, img_size=448, cross_attention=cross_grid
-    )
+    disease_grid = None
+    disease_strength = 1.0
+    if hasattr(model, "get_disease_attention"):
+        disease_grid, probs = model.get_disease_attention(images, threshold=0.35)
+        if probs.numel() >= 13:
+            max_abn = float(probs[0, :12].max().item())
+            disease_strength = float(np.clip(0.35 + 0.65 * (max_abn / 0.65), 0.38, 1.0))
+
+    if disease_grid is not None:
+        heatmaps = model.encoder.get_attention_heatmap(
+            images, img_size=448, cross_attention=cross_grid, disease_attention=disease_grid
+        )
+    else:
+        heatmaps = model.encoder.get_attention_heatmap(
+            images, img_size=448, cross_attention=cross_grid
+        )
     attention_448 = heatmaps[0, 0].detach().float().cpu().numpy()
 
     if not np.isfinite(attention_448).all():
@@ -775,8 +847,8 @@ def create_attention_overlay(
     g_chan = np.clip(225.0 * (1.0 - np.power(intensity, 1.35)) + 30.0 * intensity, 0.0, 255.0)
     b_chan = np.clip(90.0 * np.power(1.0 - intensity, 2.0), 0.0, 255.0)
 
-    # Moderate smooth alpha (peaks around 0.45, fades smoothly to 0 so lungs & mediastinum stay clear)
-    alpha_chan = 0.46 * np.power(intensity, 1.15)
+    # Moderate smooth alpha scaled by pathology confidence
+    alpha_chan = (0.48 * disease_strength) * np.power(intensity, 1.15)
 
     rgba_map = np.stack(
         [
@@ -1150,9 +1222,18 @@ def main():
                                     lateral_tensor,
                                     token_ids=best_out_ids,
                                     special_ids=(hm_entry["bos"], hm_entry["eos"], hm_entry["pad"]),
+                                    id2word=hm_entry.get("id2word"),
                                 )
                             except Exception as ex:
                                 st.warning(f"⚠️ Lỗi sinh Attention Heatmap: {ex}")
+
+                        from data.chexpert_labeler import CANONICAL_CHEXPERT_14
+                        detected_tags = [
+                            (CANONICAL_CHEXPERT_14[i], float(mlc_probs[i]))
+                            for i in range(min(13, len(mlc_probs)))
+                            if mlc_probs[i] >= 0.35
+                        ]
+                        detected_tags.sort(key=lambda x: x[1], reverse=True)
 
                         st.session_state["diagnosis"] = {
                             "raw_report": best_raw_report,
@@ -1160,6 +1241,7 @@ def main():
                             "structured_en": structured_en,
                             "heatmap_image": heatmap_image,
                             "selected_model": all_entries[best_key]["label"],
+                            "detected_tags": detected_tags,
                             "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
                             "uploaded_fname": uploaded_filename,
                         }
@@ -1235,10 +1317,12 @@ def main():
                 dx = st.session_state["diagnosis"]
                 structured_en = dx.get("structured_en", split_clinical_report(dx["raw_report"]))
                 selected_lbl = dx.get("selected_model", "")
-                st.markdown(
-                    f'<span class="dataset-badge">Mô hình: {selected_lbl}</span>',
-                    unsafe_allow_html=True,
-                )
+                detected_tags = dx.get("detected_tags", [])
+                badges_html = f'<span class="dataset-badge">Mô hình: {selected_lbl}</span>'
+                if detected_tags:
+                    for d_name, d_prob in detected_tags[:5]:
+                        badges_html += f'<span class="split-badge">{d_name}: {d_prob:.0%}</span>'
+                st.markdown(badges_html, unsafe_allow_html=True)
 
                 st.markdown('<div class="sub-label">FINDINGS (Mô hình AI):</div>', unsafe_allow_html=True)
                 st.markdown(f'<div class="report-box">{structured_en["findings"]}</div>', unsafe_allow_html=True)

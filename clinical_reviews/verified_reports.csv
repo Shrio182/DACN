@@ -1,0 +1,29 @@
+﻿timestamp,case_id,model_used,doctor_name,ai_evaluation,doctor_notes,verified_diseases,final_clinical_conclusion,ai_report_vi,ai_report_en
+2026-11-20 12:00:00,CASE_02,IU-Xray (TimPhoi),BS. Chẩn đoán Hình ảnh,"✅ Chính xác, dùng được ngay","Bóng tim to, quai động mạch chủ nổi rõ.",Bóng tim to (Cardiomegaly),Đường viền bóng tim bình thường. Hai phế trường phổi sáng rõ. Thoái hóa đốt sống ngực.,Đường viền bóng tim bình thường. Hai phế trường phổi sáng rõ. Thoái hóa đốt sống ngực.,the cardiac contours are normal the lungs are clear thoracic spondylosis
+2026-11-21 08:07:31,CASE_20261121_080628,IU-Xray Archive (MeSH 65) + IU-Xray TimPhoi (CheXpert 14) + MIMIC-CXR (CheXpert 14),BS. Chẩn đoán Hình ảnh,✏️ Cần chỉnh sửa,,,"1. Nhu mô phổi:
+   Nhu mô phổi không thấy tổn thương đông đặc khu trú.
+
+2. Màng phổi:
+   Hai góc sườn hoành nhọn, không có hình ảnh tràn dịch hoặc tràn khí màng phổi.
+
+3. Tim – Trung thất:
+   Bóng tim và trung thất có kích thước, đường viền trong giới hạn bình thường.
+
+4. Khung xương thành ngực:
+   Khung xương lồng ngực quan sát được không thấy bất thường cấp tính.
+
+KẾT LUẬN:
+   Hiện chưa ghi nhận bất thường tim phổi cấp tính trên phim X-quang ngực.","1. Nhu mô phổi:
+   Nhu mô phổi không thấy tổn thương đông đặc khu trú.
+
+2. Màng phổi:
+   Hai góc sườn hoành nhọn, không có hình ảnh tràn dịch hoặc tràn khí màng phổi.
+
+3. Tim – Trung thất:
+   Bóng tim và trung thất có kích thước, đường viền trong giới hạn bình thường.
+
+4. Khung xương thành ngực:
+   Khung xương lồng ngực quan sát được không thấy bất thường cấp tính.
+
+KẾT LUẬN:
+   Hiện chưa ghi nhận bất thường tim phổi cấp tính trên phim X-quang ngực.",Heart size and mediastinal contour are normal pulmonary vascularity is within normal limits. No focal consolidation suspicious pulmonary opacity pneumothorax or definite pleural effusion visualized. Osseous structures appear intact no acute cardiopulmonary abnormality.
