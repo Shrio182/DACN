@@ -21,12 +21,14 @@ class IUXrayDataset(Dataset):
         max_len: int = 60,
         img_size: int = 448,
         augment: bool = False,
+        use_paired_views: bool = True,
     ):
         with open(processed_json, "r", encoding="utf-8") as f:
             self.items = json.load(f)
         self.image_root = image_root
         self.max_len = max_len
         self.augment = augment
+        self.use_paired_views = use_paired_views
 
         tf_list = [transforms.Grayscale(num_output_channels=1), transforms.Resize((img_size, img_size))]
         if augment:
@@ -58,9 +60,29 @@ class IUXrayDataset(Dataset):
 
     def __getitem__(self, idx):
         d = self.items[idx]
-        paths = list(d["image_path"][:2])
-        if len(paths) == 1:
-            paths = [paths[0], paths[0]]
+        raw_paths = d.get("image_path")
+        if isinstance(raw_paths, str):
+            paths = [raw_paths] if raw_paths.strip() else []
+        elif isinstance(raw_paths, (list, tuple)):
+            paths = [str(p).strip() for p in raw_paths if str(p).strip()]
+        else:
+            paths = []
+
+        if not paths:
+            f_p = str(d.get("frontal", "")).strip()
+            l_p = str(d.get("lateral", "")).strip()
+            if f_p:
+                paths = [f_p, l_p] if l_p else [f_p]
+        if not paths:
+            raise ValueError(f"Mẫu id={d.get('id', idx)} không có đường dẫn ảnh hợp lệ.")
+
+        if self.use_paired_views:
+            paths = paths[:2]
+            if len(paths) == 1:
+                paths = [paths[0], paths[0]]
+        else:
+            paths = paths[:1]
+
         images = torch.stack([self._load_image(p) for p in paths], dim=0)
 
         ids = d["report_ids"][: self.max_len]

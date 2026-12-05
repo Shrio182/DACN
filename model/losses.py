@@ -28,8 +28,8 @@ def term_weighted_cross_entropy(
     weights = term_weight_table[targets_flat]
     mask = (targets_flat != pad_idx).float()
     
-    # Tính trung bình tổn thất có trọng số trên các token hợp lệ
-    return (loss * weights * mask).sum() / mask.sum().clamp(min=1)
+    # Tính trung bình tổn thất có trọng số trên các token hợp lệ theo đúng Công thức (8)
+    return (loss * weights * mask).sum() / (weights * mask).sum().clamp(min=1e-8)
 
 
 def mlc_bce_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:

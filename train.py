@@ -206,7 +206,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data_dir", required=True, help="Thư mục dữ liệu đã tiền xử lý")
     ap.add_argument("--output_dir", default=".", help="Thư mục lưu checkpoints/ và logs/")
-    ap.add_argument("--arch", choices=["v1", "v2"], default="v2", help="Kiến trúc v1 (chuẩn cũ) hoặc v2 (tái cấu trúc)")
+    ap.add_argument("--arch", choices=["paper", "v1", "v2"], default="paper", help="Kiến trúc paper (chuẩn bài báo IEEE TMI 2022), v1 (cũ) hoặc v2 (mở rộng)")
+    ap.add_argument("--dataset_tag", default="", help="Nhãn bộ dữ liệu riêng (archive, timphoi, mimic) để xuất best_<tag>.pt + vocab_<tag>.json")
     ap.add_argument("--backbone", default="vit", help="vit | biomedclip | timm:<name>")
     ap.add_argument("--patch_size", type=int, default=None, help="Ghi đè patch_size (16 hoặc 32)")
     ap.add_argument("--stage", choices=["joint", "pretrain_mlc", "finetune"], default="joint")
@@ -222,12 +223,32 @@ def main():
     args = ap.parse_args()
 
     tcfg = TrainConfig()
-    mcfg = ModelConfig.v2_unified() if args.arch == "v2" else ModelConfig()
-    if args.backbone and args.backbone != "vit":
-        mcfg.encoder_backbone = args.backbone
-        mcfg.encoder_pretrained = True
-    if args.patch_size:
-        mcfg.patch_size = args.patch_size
+    if args.arch == "paper":
+        mcfg = ModelConfig.paper()
+    elif args.arch == "v2":
+        mcfg = ModelConfig.v2_unified()
+    else:
+        mcfg = ModelConfig()
+
+    if args.arch != "paper":
+        if args.backbone and args.backbone != "vit":
+            mcfg.encoder_backbone = args.backbone
+            mcfg.encoder_pretrained = True
+        if args.patch_size:
+            mcfg.patch_size = args.patch_size
+    else:
+        # Chế độ chuẩn bài báo: tắt toàn bộ thành phần mở rộng v2
+        mcfg.patch_size = 32
+        mcfg.encoder_backbone = "vit"
+        mcfg.encoder_pretrained = False
+        mcfg.use_view_embedding = False
+        mcfg.use_pre_ln = True
+        mcfg.use_relational_memory = True
+        mcfg.use_mlc_conditioning = False
+        mcfg.mlc_head_type = "cls"
+        mcfg.loss_mlc_type = "bce"
+        mcfg.itm_mode = "cls_cosine"
+
     if args.epochs:
         tcfg.epochs = args.epochs
     if args.batch_size:
@@ -257,6 +278,7 @@ def main():
         max_len=mcfg.max_seq_len,
         img_size=mcfg.img_size,
         augment=(args.arch == "v2"),
+        use_paired_views=mcfg.use_paired_views,
     )
     sampler = _build_weighted_sampler(train_ds) if tcfg.use_weighted_sampler else None
     train_loader = DataLoader(
@@ -277,6 +299,7 @@ def main():
             max_len=mcfg.max_seq_len,
             img_size=mcfg.img_size,
             augment=False,
+            use_paired_views=mcfg.use_paired_views,
         )
         val_loader = DataLoader(
             val_ds,
@@ -288,7 +311,14 @@ def main():
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = args.amp and torch.cuda.is_available()
-    print(f"[Config] arch={args.arch} | stage={args.stage} | backbone={mcfg.encoder_backbone} | patch={mcfg.patch_size} | mlc={mcfg.mlc_head_type} ({mcfg.num_mlc_labels}) | itm={mcfg.itm_mode}")
+    patches_per_view = (mcfg.img_size // mcfg.patch_size) ** 2
+    total_patches = patches_per_view * (2 if mcfg.use_paired_views else 1)
+    print(
+        f"[Config] arch={args.arch} | tag={args.dataset_tag or '-'} | stage={args.stage} | "
+        f"backbone={mcfg.encoder_backbone} | patch={mcfg.patch_size} ({total_patches} patches) | "
+        f"pre_ln={mcfg.use_pre_ln} | rel_mem={mcfg.use_relational_memory} | "
+        f"mlc={mcfg.mlc_head_type}/{mcfg.loss_mlc_type} ({mcfg.num_mlc_labels}) | itm={mcfg.itm_mode}"
+    )
     print(f"[Data] train={len(train_ds)} | val={len(val_loader.dataset) if val_loader else 0} | vocab={mcfg.vocab_size} | device={device}")
 
     model = MulticriteriaTransformer(mcfg, tcfg).to(device)
@@ -307,9 +337,13 @@ def main():
     log_dir = os.path.join(args.output_dir, "logs")
     os.makedirs(ckpt_dir, exist_ok=True)
     os.makedirs(log_dir, exist_ok=True)
-    shutil.copyfile(vocab_path, os.path.join(ckpt_dir, "vocab_unified.json"))
+    tag = args.dataset_tag.strip()
+    vocab_out_name = f"vocab_{tag}.json" if tag else ("vocab_unified.json" if args.arch == "v2" else "vocab.json")
+    best_out_name = f"best_{tag}.pt" if tag else ("best_unified.pt" if args.arch == "v2" else ("best_paper.pt" if args.arch == "paper" else "best.pt"))
+    log_out_name = f"train_log_{tag}.csv" if tag else "train_log.csv"
+    shutil.copyfile(vocab_path, os.path.join(ckpt_dir, vocab_out_name))
 
-    log_path = os.path.join(log_dir, "train_log.csv")
+    log_path = os.path.join(log_dir, log_out_name)
     log_file = open(log_path, "w", newline="", encoding="utf-8")
     log_writer = csv.writer(log_file)
     log_writer.writerow(["epoch", "avg_loss", "val_cider", "val_mlc_f1", "score", "lr_rest", "time_sec"])
@@ -324,8 +358,12 @@ def main():
         epoch_start = time.time()
         epoch_loss_sum = 0.0
         epoch_steps = 0
-        # Scheduled ground-truth MLC conditioning ở vài epoch đầu giai đoạn joint/finetune
-        gt_ratio = max(0.0, 0.5 * (1.0 - epoch / max(1, min(5, tcfg.epochs)))) if args.stage != "pretrain_mlc" else 0.0
+        # Scheduled ground-truth MLC conditioning ở vài epoch đầu giai đoạn joint/finetune (chỉ khi bật use_mlc_conditioning)
+        gt_ratio = (
+            max(0.0, 0.5 * (1.0 - epoch / max(1, min(5, tcfg.epochs))))
+            if (args.stage != "pretrain_mlc" and mcfg.use_mlc_conditioning)
+            else 0.0
+        )
 
         for step, (images, report_ids, mlc_labels) in enumerate(train_loader):
             images = images.to(device, non_blocking=True)
@@ -382,7 +420,7 @@ def main():
         if score > best_score:
             best_score = score
             patience_counter = 0
-            best_path = os.path.join(ckpt_dir, "best_unified.pt" if args.arch == "v2" else "best.pt")
+            best_path = os.path.join(ckpt_dir, best_out_name)
             _save_checkpoint(best_path, model, mcfg, epoch, val_cider, val_mlc_f1, score)
             print(f"  ↑ Kỷ lục mới (score={best_score:.4f}) -> Đã lưu {best_path}")
         else:

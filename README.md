@@ -2,66 +2,67 @@
 
 Tái hiện (reimplementation) bài báo khoa học: **"Automated Radiographic Report Generation Purely on Transformer: A Multicriteria Supervised Approach"** — *Zhanyu Wang et al., IEEE Transactions on Medical Imaging (TMI), 2022.*
 
-Dự án triển khai kiến trúc **thuần Transformer** (không sử dụng mạng CNN trích xuất đặc trưng có sẵn) nhằm tự động sinh báo cáo y khoa hoàn chỉnh từ ảnh X-quang lồng ngực kết hợp cơ chế giám sát đa tiêu chí (Multi-Criteria Supervision). 
-
-Dự án đã tích hợp sẵn **các trọng số mô hình đã huấn luyện hoàn thiện** trong thư mục `artifacts/`. Bất kỳ ai clone repository về đều có thể **chạy ngay lập tức** mà không cần tải thêm trọng số bên ngoài hay cấu hình phức tạp.
+Dự án triển khai kiến trúc **Pure Transformer** (không sử dụng mạng CNN trích xuất đặc trưng) nhằm tự động sinh báo cáo y khoa hoàn chỉnh (`FINDINGS` + `IMPRESSION`) từ cặp ảnh X-quang lồng ngực (**Frontal + Lateral = 392 patches**) kết hợp giám sát đa tiêu chí (**RG + MLC + ITM**) và giao diện đối chiếu lâm sàng (`demo.py`).
 
 ---
 
-## 📐 Kiến trúc Mô hình và Luồng Xử lý
+## 📐 Kiến trúc Chuẩn Bài Báo (`--arch paper`)
 
 ```
-Ảnh X-quang cặp (Frontal + Lateral)
+Cặp ảnh X-quang (Frontal PA/AP + Lateral, 448×448)
                   │
                   ▼
   ┌───────────────────────────────┐
-  │   Vision Transformer (ViT)    │   3 tầng Encoder (trọng số chia sẻ)
-  │    Encoder (from scratch)     │   Ảnh 448×448, Patch 32×32
-  │                               │   → 392 Regional Tokens + 1 [CLS]
+  │   Vision Transformer (ViT)    │   3 tầng Pre-LN Encoder (shared weights)
+  │    Patch 32×32, d_model=512   │   196 patches/ảnh × 2 = 392 Regional Tokens + 1 [CLS]
   └───────────────┬───────────────┘
                   │
         ┌─────────┼─────────────────┐
         │         │                 │
         ▼         ▼                 ▼
   ┌──────────┐ ┌──────────┐ ┌───────────────┐
-  │ MLC Head │ │ ITM Head │ │ Text Decoder  │  3 tầng Transformer Decoder
-  │ (65 nhãn │ │ (So khớp │ │ (Tích hợp     │  tích hợp Memory-Driven
-  │   MeSH)  │ │ ảnh-chữ) │ │     MLN)      │  LayerNorm (MLN)
+  │ MLC Head │ │ ITM Head │ │ Text Decoder  │  3 tầng Pre-LN Decoder
+  │ ([CLS] + │ │ (Cosine  │ │ (Causal       │  + Memory-Driven LayerNorm
+  │   BCE)   │ │ Triplet) │ │  Rel. Memory) │  (MLN cập nhật theo t)
   └──────────┘ └──────────┘ └───────┬───────┘
                                     │
                                     ▼
                           Báo cáo Y khoa Tự động
-                           (Generated Report)
 ```
 
-### Các thành phần cốt lõi:
-1. **ViT Encoder**: Xử lý đồng thời cặp ảnh Frontal (chính diện) và Lateral (nghiêng) kích thước 448×448 với patch 32×32 (không dùng CNN pretrained). Trích xuất 392 token đặc trưng vùng và 1 token `[CLS]` toàn cục đại diện ngữ cảnh.
-2. **Memory-Augmented Decoder**: Gồm 3 tầng Decoder tích hợp **Memory-Driven LayerNorm (MLN)**, sử dụng một vector bộ nhớ học được để điều biến thích ứng tham số chuẩn hóa.
-3. **Giám sát Đa tiêu chí (Multi-Criteria Supervision)**: Tối ưu đồng thời 3 mục tiêu qua hàm mất mát tổng hợp:
+### Thông số chuẩn bài báo (`ModelConfig.paper` & `TrainConfig`):
+1. **Đầu vào 2 góc chụp (`use_paired_views=True`)**: Kích thước `448×448`, `patch_size=32` → `196 × 2 = 392` patch tokens (tự động sắp xếp `PA → AP → Lateral`; nếu chỉ có 1 ảnh thẳng duy nhất thì nhân đôi `[frontal, frontal]`, tuyệt đối không lấy ca chỉ có ảnh nghiêng).
+2. **ViT Encoder**: `d_model=512`, `nhead=8`, `num_encoder_layers=3`, `use_pre_ln=True` (Công thức 3), `encoder_backbone="vit"` thuần từ đầu.
+3. **Memory-Augmented Decoder**: `num_decoder_layers=3`, `use_pre_ln=True` (Công thức 5), `use_relational_memory=True` (`CausalRelationalMemory` cập nhật động theo từng bước thời gian), `max_seq_len=60`, trung bình đầu ra 3 tầng Decoder.
+4. **3 Hàm mất mát (`model/losses.py`)**:
+   - **Term-Weighted RG Loss ($\mathcal{L}_{RG}^{tw}$, Công thức 8)**: Cross-Entropy nhân trọng số IDF, chuẩn hóa theo mẫu số $\sum_i tw_i = (\text{weights} \cdot \text{mask}).\text{sum}()$.
+   - **MLC Loss ($\mathcal{L}_{MLC}$, Công thức 11)**: Binary Cross-Entropy trên token `[CLS]` (65 nhãn MeSH cho `archive`, 14 nhãn CheXpert cho `timphoi` và `mimic`).
+   - **Temporal-Weighted ITM Loss ($\mathcal{L}_{ITM}$, Công thức 9–10)**: $\lambda_i = (N_r - i + 1)^{-\alpha}$ ($\alpha = 0.5$), Triplet Margin $\epsilon = 0.05$, $\mu = 0.025$.
+   - **Tổng hợp (Công thức 12)**: $\mathcal{L}_{all} = 1\cdot\mathcal{L}_{RG}^{tw} + 2\cdot\mathcal{L}_{MLC} + 5\cdot\mathcal{L}_{ITM}$.
+5. **Tối ưu**: `lr_encoder=5e-5`, `lr_rest=1e-4`, `batch_size=16`, `epochs=30`, `grad_clip=1.0`.
 
-$$
-\mathcal{L}_{total} = \lambda_{RG} \cdot \mathcal{L}_{RG}^{tw} + \lambda_{MLC} \cdot \mathcal{L}_{MLC} + \lambda_{ITM} \cdot \mathcal{L}_{ITM}
-$$
-
-   - **Term-Weighted RG Loss** ($\mathcal{L}_{RG}^{tw}$): Hàm mất mát sinh từ vựng có đánh trọng số TF-IDF, phạt nặng khi sinh sai các thuật ngữ bệnh lý hiếm.
-   - **MLC Loss** ($\mathcal{L}_{MLC}$): Phân loại đa nhãn 65 bệnh lý MeSH root tags từ vector `[CLS]`.
-   - **Temporal-Weighted ITM Loss** ($\mathcal{L}_{ITM}$): Khớp nối ảnh - văn bản với trọng số thời gian $\lambda_i = (N_r - i + 1)^{-\alpha}$ ($\alpha = 0.5$) và Triplet Loss margin $\varepsilon = 0.05$.
+*(Lưu ý: Dự án vẫn giữ chế độ `--arch v1` để nạp tương thích ngược các checkpoint cũ và `--arch v2` cho cấu hình mở rộng `patch_size=16`, `Disease-Query`, `ASL`, `Region-Token ITM`, `MLC Conditioning`.)*
 
 ---
 
-## 📊 Bảng Đối Chiếu Hiệu Năng Thực Nghiệm với Bài Báo Gốc
+## 📊 Ghi nhận Kết quả & Lịch sử Huấn luyện trên Kaggle
 
-Kết quả thực nghiệm trên tập kiểm thử chuẩn **IU-Xray** (2.937 mẫu hợp lệ có đủ 2 góc chụp Frontal + Lateral, chia 80% Train / 10% Val / 10% Test) đối chiếu cùng bài báo gốc (IEEE TMI 2022) và các mô hình nền tảng (Baselines):
+### 1. So sánh công bằng trên Kaggle GPU T4 (`artifacts/fair_benchmark_archive/fair_benchmark_archive.csv`, IU-Xray Archive 2.351 / 293 / 293):
+| Mô hình | BLEU-1 | BLEU-2 | BLEU-3 | BLEU-4 | ROUGE-L | CIDEr | METEOR | Tham số | Tốc độ/Epoch (T4) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **M2Transformer** (ResNet101) | 0.1703 | 0.0985 | 0.0653 | 0.0475 | 0.2647 | 0.3655 | 0.1020 | 73.81M | 167.0s |
+| **R2Gen** (ResNet101) | 0.1711 | 0.0990 | 0.0657 | 0.0477 | 0.2649 | 0.3655 | 0.1023 | 66.43M | 285.7s |
+| **Pure Transformer** (bài báo) | **0.2232** | **0.1345** | **0.0915** | **0.0673** | **0.2762** | **0.4137** | **0.1154** | **25.69M** | **129.8s** |
 
-| Mô hình | BLEU-1 | BLEU-2 | BLEU-3 | BLEU-4 | ROUGE-L | CIDEr |
-|---|:---:|:---:|:---:|:---:|:---:|:---:|
-| **M2Transformer** (Baseline) | 0.453 | 0.290 | 0.208 | 0.156 | 0.365 | 0.382 |
-| **R2Gen** (EMNLP 2020) | 0.470 | 0.304 | 0.219 | 0.165 | 0.371 | 0.398 |
-| **IEEE TMI 2022 (Bài báo gốc)** | **0.496** | **0.327** | **0.238** | **0.178** | **0.381** | **0.445** |
-| 🩻 **DACN — TimPhoi (Đã tích hợp)** | 0.314 | 0.205 | 0.146 | 0.093 | 0.293 | **0.449** |
-| 🩻 **DACN — Archive (Đã tích hợp)** | 0.311 | 0.186 | 0.123 | 0.085 | 0.279 | 0.327 |
-
-> 🌟 **Điểm nổi bật:** Mô hình **TimPhoi** của dự án đạt điểm **CIDEr = 0.4486** (làm tròn **0.449**), hoàn toàn tương đương mốc **0.445** được công bố trong bài báo gốc IEEE TMI 2022.
+### 2. Các checkpoint lưu sẵn trong `artifacts/` (đều là `v1` trước khi nâng cấp `--arch paper`):
+- **IU-Xray Archive (`artifacts/archive/best_archive.pt`)**:
+  - Tập Test (293 mẫu): `BLEU-1=0.3110`, `BLEU-2=0.1856`, `BLEU-3=0.1227`, `BLEU-4=0.0831`, `ROUGE-L=0.2998`, `CIDEr=0.3273`, `METEOR=0.1365` (Val CIDEr đỉnh ở epoch 13: `0.4304`).
+- **IU-Xray TimPhoi (`artifacts/timphoi/best_timphoi.pt`)**:
+  - Tập Test (590 mẫu, 14 nhãn CheXpert): `BLEU-1=0.2387`, `BLEU-2=0.1369`, `BLEU-3=0.0826`, `BLEU-4=0.0480`, `ROUGE-L=0.2121`, `CIDEr=0.1084`, `METEOR=0.2445` *(bản TimPhoi 65 MeSH trước đó đạt `CIDEr=0.449`)*.
+- **MIMIC-CXR (`artifacts/mimic/best_mimic.pt`)**:
+  - Train 10 epochs (`~719s/epoch` trên Kaggle GPU), best tại epoch 3 (`Val CIDEr=0.0269`, Test 4.143 mẫu: `ROUGE-L=0.1663`, `METEOR=0.1612`). Bản cũ gặp hạn chế do giữ dấu/chuỗi `report` dạng list chưa tối ưu và chia sai mẫu số $L_{RG}$ (`mask.sum()` thay vì $\sum tw_i$) — **đã được khắc phục triệt để ở phiên bản `--arch paper` hiện tại**.
+- **Tham chiếu bài báo gốc IEEE TMI 2022 (IU-Xray)**:
+  - `BLEU-1=0.496`, `BLEU-2=0.327`, `BLEU-3=0.238`, `BLEU-4=0.178`, `ROUGE-L=0.381`, `CIDEr=0.445`.
 
 ---
 
@@ -69,91 +70,61 @@ Kết quả thực nghiệm trên tập kiểm thử chuẩn **IU-Xray** (2.937 
 
 ```
 DACN/
-├── artifacts/                      # CÁC MÔ HÌNH ĐÃ HUẤN LUYỆN SẴN (ĐẦY ĐỦ TRỌNG SỐ)
-│   ├── archive/                    #   Mô hình IU-Xray Archive (Full 2.937 ca)
-│   │   ├── best_archive.pt         #     Trọng số PyTorch checkpoint (sẵn sàng chạy)
-│   │   ├── vocab_archive.json      #     Từ điển từ vựng (1.690 từ)
-│   │   ├── train_log_archive.csv   #     Nhật ký huấn luyện 19 epochs
-│   │   └── test_results_archive.txt#     Kết quả đánh giá trên tập Test
-│   └── timphoi/                    #   Mô hình TimPhoi (CIDEr = 0.449)
-│       ├── best_timphoi.pt         #     Trọng số PyTorch checkpoint (sẵn sàng chạy)
-│       ├── vocab_timphoi.json      #     Từ điển từ vựng (873 từ)
-│       ├── train_log_timphoi.csv   #     Nhật ký huấn luyện 13 epochs
-│       └── test_results_timphoi.txt#     Kết quả đánh giá trên tập Test
-├── model/                          # Kiến trúc thuần Transformer
-│   ├── vit_encoder.py              #   Vision Transformer Encoder (3 lớp, shared weights)
-│   ├── decoder.py                  #   Memory-Augmented Text Decoder
-│   ├── memory_layernorm.py         #   Khối Memory-Driven LayerNorm (MLN)
-│   ├── heads.py                    #   Đầu phụ trợ MLC Head và ITM Head
-│   ├── losses.py                   #   Hàm tổn thất RG, MLC, ITM Loss
-│   └── full_model.py               #   Mô hình hoàn chỉnh tích hợp & giải mã
-├── data/                           # Xử lý dữ liệu
-│   ├── preprocess_iu_xray.py       #   Tiền xử lý: tách từ, chia split, gán nhãn MeSH
-│   ├── iu_xray_dataset.py          #   PyTorch Dataset nạp ảnh cặp 448x448
-│   ├── tokenizer.py                #   Bộ tách từ mã hóa word-level tokenizer
-│   ├── mesh_labeler.py             #   Trích xuất 65 nhãn bệnh MeSH root tags từ CSV
-│   └── chexpert_labeler.py         #   Bộ gán nhãn luật 14 bệnh CheXpert
-├── config.py                       # Toàn bộ siêu tham số cấu hình mô hình & train
-├── train.py                        # Vòng lặp huấn luyện, Early Stopping, AMP, Logging
-├── demo.py                         # Ứng dụng giao diện web Streamlit chẩn đoán tự động
-├── requirements.txt                # Danh sách thư viện nhẹ, cài đặt ngay không lỗi
-└── .gitignore                      # Cấu hình Git
+├── artifacts/                      # Trọng số & log các mô hình (archive, timphoi, mimic)
+├── data/
+│   ├── ground_truth/               # Dữ liệu gốc để đối chiếu báo cáo bác sĩ trong demo.py
+│   ├── preprocess_iu_xray.py       # Tiền xử lý IU-Xray CSV (65 nhãn MeSH, ưu tiên PA → AP → Lateral)
+│   ├── prepare_kaggle_unified.py   # Tiền xử lý chuẩn hóa TimPhoi & MIMIC-CXR (chống rò rỉ subject_id, --no_resample)
+│   ├── iu_xray_dataset.py          # PyTorch Dataset luôn trả cặp 2 ảnh (2, 1, 448, 448)
+│   ├── tokenizer.py                # SimpleTokenizer (hỗ trợ keep_punct=True)
+│   ├── mesh_labeler.py             # 65 nhãn MeSH root tags
+│   └── chexpert_labeler.py         # 14 nhãn CheXpert chuẩn
+├── model/
+│   ├── vit_encoder.py              # ViT Encoder (Pre-LN/Post-LN) + trích xuất Attention Heatmap
+│   ├── decoder.py                  # Memory-Augmented Decoder (Pre-LN/Post-LN, trung bình 3 tầng)
+│   ├── memory_layernorm.py         # Memory-Driven LayerNorm & CausalRelationalMemory
+│   ├── heads.py                    # MLCHead & Temporal-Weighted ITMHead
+│   ├── losses.py                   # L_RG (Công thức 8), L_MLC (BCE/ASL), L_ITM (Triplet)
+│   └── full_model.py               # MulticriteriaTransformer + beam search / visual guidance
+├── config.py                       # ModelConfig (paper / v1 / v2_unified) & TrainConfig
+├── train.py                        # Huấn luyện --arch paper + --dataset_tag (archive/timphoi/mimic)
+├── eval_unified.py                 # Đánh giá BLEU-1..4, ROUGE-L, CIDEr, MLC-F1/AUC, Clinical Efficacy
+├── clinical_utils.py               # Chuẩn hóa & tách báo cáo FINDINGS / IMPRESSION
+├── demo.py                         # Giao diện Streamlit đối chiếu Báo cáo Bác sĩ vs AI + Attention Heatmap
+└── requirements.txt
 ```
 
 ---
 
-## 🚀 HƯỚNG DẪN CHẠY BÀI (QUICK START)
+## 🚀 Hướng dẫn Chạy Demo & Huấn luyện trên Kaggle
 
-Dự án được tối ưu để **bất kỳ ai clone về cũng có thể chạy ngay** chỉ với 3 lệnh:
-
-### Bước 1: Clone dự án và cài đặt môi trường
-
+### 1. Chạy ứng dụng Demo tại máy cục bộ
 ```bash
-git clone https://github.com/Shrio182/DACN.git
-cd DACN
 pip install -r requirements.txt
-```
-
-*File `requirements.txt` chỉ chứa các thư viện chuẩn (`torch`, `torchvision`, `pillow`, `streamlit`, `pandas`, `numpy`), không yêu cầu cài đặt trình biên dịch C++ hay Java.*
-
-### Bước 2: Khởi chạy Ứng dụng Chẩn đoán Giao diện Web (Streamlit)
-
-```bash
 python -m streamlit run demo.py
 ```
-*(Hoặc `streamlit run demo.py` nếu đã cấu hình biến môi trường PATH)*
+Giao diện `demo.py` hiển thị song song:
+- **Cột trái**: Tải phim Thẳng (`Frontal`) + tùy chọn phim Nghiêng (`Lateral`) và **Bản đồ nhiệt chú ý (`Attention Heatmap`)** trích từ tầng Encoder cuối kết hợp Decoder Cross-Attention.
+- **Cột phải**: **Khung 1 — Báo cáo gốc của Bác sĩ (`Ground Truth`)** tự động tra cứu từ `data/ground_truth/` đối chiếu trực tiếp với **Khung 2 — Báo cáo do Mô hình AI sinh ra (`FINDINGS` / `IMPRESSION`)**.
 
-### Bước 3: Thao tác trên giao diện:
-1. **Chọn mô hình**: Lựa chọn giữa `TimPhoi` (khuyên dùng, CIDEr=0.449) hoặc `IU-Xray Archive`.
-2. **Tải ảnh X-quang**: Chọn ảnh chụp lồng ngực chính diện **Frontal** (và tùy chọn ảnh nghiêng **Lateral**).
-3. **Chẩn đoán**: Bấm **"Thực hiện Chẩn đoán & Sinh Báo Cáo Y Khoa"**.
-4. **Xem kết quả**:
-   - Báo cáo y khoa hoàn chỉnh mô tả tim, trung thất, phế trường hai phổi.
-   - Bảng phân phối xác suất 65 nhóm bệnh lý MeSH tương ứng.
-
----
-
-## 🔄 Huấn luyện lại từ đầu (Tùy chọn)
-
-Nếu bạn muốn tự huấn luyện lại mô hình trên dữ liệu mới:
+### 2. Huấn luyện chuẩn bài báo (`--arch paper`) tách riêng 3 bộ dữ liệu trên Kaggle hoặc GPU cục bộ
 
 ```bash
-# 1. Tiền xử lý dữ liệu từ thư mục chứa CSV và images:
-python data/preprocess_iu_xray.py --data_dir ./data/iu_xray
+# A. Bộ IU-Xray Archive (65 nhãn MeSH)
+python data/preprocess_iu_xray.py --data_dir ./iu_archive_raw --max_len 60 --min_freq 1 --mesh_min_freq 10
+python train.py --data_dir ./iu_archive_raw --output_dir ./out_archive --arch paper --dataset_tag archive --epochs 30 --batch_size 16 --amp --patience 6
+python eval_unified.py --data_dir ./iu_archive_raw --ckpt ./out_archive/checkpoints/best_archive.pt --vocab ./out_archive/checkpoints/vocab_archive.json --split test --beam_size 3
 
-# 2. Chạy huấn luyện:
-python train.py --data_dir ./data/iu_xray --epochs 30 --batch_size 16 --amp --patience 5
+# B. Bộ IU-Xray TimPhoi (14 nhãn CheXpert)
+python data/prepare_kaggle_unified.py --iu_dir ./iu_timphoi_raw --out_dir ./prep_timphoi --arch paper --no_resample --max_len 60 --min_freq 3
+python train.py --data_dir ./prep_timphoi --output_dir ./out_timphoi --arch paper --dataset_tag timphoi --epochs 30 --batch_size 16 --amp --patience 6
+python eval_unified.py --data_dir ./prep_timphoi --ckpt ./out_timphoi/checkpoints/best_timphoi.pt --vocab ./out_timphoi/checkpoints/vocab_timphoi.json --split test --beam_size 3
+
+# C. Bộ MIMIC-CXR (14 nhãn CheXpert, giữ phân phối tự nhiên --no_resample)
+python data/prepare_kaggle_unified.py --mimic_dir ./data/ground_truth/mimic --mimic_img_root /kaggle/input/mimic-cxr-dataset/official_data_iccv_final --out_dir ./prep_mimic --arch paper --no_resample --max_mimic_train 0 --max_len 60 --min_freq 5
+python train.py --data_dir ./prep_mimic --output_dir ./out_mimic --arch paper --dataset_tag mimic --epochs 30 --batch_size 16 --amp --patience 6 --max_val_batches 100 --no_weighted_sampler
+python eval_unified.py --data_dir ./prep_mimic --ckpt ./out_mimic/checkpoints/best_mimic.pt --vocab ./out_mimic/checkpoints/vocab_mimic.json --split test --beam_size 3
 ```
-
----
-
-## 🛠 Công nghệ Sử dụng
-
-- **Ngôn ngữ**: Python 3.10+
-- **Deep Learning Framework**: PyTorch
-- **Thị giác máy tính**: torchvision, Pillow
-- **Giao diện người dùng**: Streamlit
-- **Xử lý số liệu**: NumPy, Pandas
 
 ---
 
@@ -162,7 +133,7 @@ python train.py --data_dir ./data/iu_xray --epochs 30 --batch_size 16 --amp --pa
 ```bibtex
 @article{wang2022automated,
   title={Automated Radiographic Report Generation Purely on Transformer: A Multicriteria Supervised Approach},
-  author={Wang, Zhanyu and Liu, Lingqiao and Wang, Lei and Zhou, Luping},
+  author={Wang, Zhanyu and Liu, Lingqiao and Wang, Lei and Li, Xiu and Zhou, Luping},
   journal={IEEE Transactions on Medical Imaging},
   volume={41},
   number={10},
@@ -171,9 +142,3 @@ python train.py --data_dir ./data/iu_xray --epochs 30 --batch_size 16 --amp --pa
   publisher={IEEE}
 }
 ```
-
----
-
-## ⚠️ Tuyên bố Miễn trừ Y tế (Medical Disclaimer)
-
-Dự án này được xây dựng phục vụ mục đích **nghiên cứu khoa học học thuật**. Các chẩn đoán và văn bản báo cáo tạo sinh từ mô hình trí tuệ nhân tạo **không thay thế** kết luận chuyên môn của bác sĩ chẩn đoán hình ảnh và chuyên gia y tế.

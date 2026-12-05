@@ -49,8 +49,8 @@ def build_annotation_from_csv(csv_reports, csv_proj):
                 reports[uid] = text
                 mesh_data[uid] = row.get("MeSH", "").strip()
 
-    # Bước 2: Đọc file góc chiếu và phân loại Frontal / Lateral
-    frontal_imgs = {}
+    # Bước 2: Đọc file góc chiếu và phân loại theo ưu tiên PA -> AP -> Frontal -> Lateral
+    frontal_candidates = {}  # uid -> (priority, fname), priority: 0=PA, 1=AP, 2=Frontal/other
     lateral_imgs = {}
     with open(csv_proj, encoding="utf-8") as f:
         for row in csv.DictReader(f):
@@ -60,12 +60,19 @@ def build_annotation_from_csv(csv_reports, csv_proj):
             proj = r.get("projection", "").strip().lower()
             if not fname:
                 continue
-            if proj in ("frontal", "pa", "ap"):
-                frontal_imgs.setdefault(uid, fname)
-            elif proj in ("lateral", "ll", "left lateral"):
+            if proj in ("lateral", "ll", "left lateral", "lat"):
                 lateral_imgs.setdefault(uid, fname)
             else:
-                frontal_imgs.setdefault(uid, fname)
+                if proj == "pa":
+                    prio = 0
+                elif proj == "ap":
+                    prio = 1
+                else:
+                    prio = 2
+                prev = frontal_candidates.get(uid)
+                if prev is None or prio < prev[0]:
+                    frontal_candidates[uid] = (prio, fname)
+    frontal_imgs = {uid: pair[1] for uid, pair in frontal_candidates.items()}
 
     # Bước 3: Ghép cặp mẫu đạt chuẩn
     data = []

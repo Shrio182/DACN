@@ -1,7 +1,9 @@
 # config.py
 # Tập hợp toàn bộ siêu tham số cấu hình của mô hình và quá trình huấn luyện.
-# Hỗ trợ cả hai chế độ:
-# - v1 (Mặc định giữ tương thích ngược 100% với các checkpoint lưu sẵn trong artifacts/).
+# Hỗ trợ ba chế độ:
+# - paper (Chuẩn bài báo IEEE TMI 2022: patch 32x32 -> 392 patches cho 2 góc chụp, Pre-LN,
+#   Causal Relational Memory, MLC=[CLS]+BCE, ITM=cls_cosine, không dùng mở rộng v2).
+# - v1 (Tương thích ngược 100% với các checkpoint lưu sẵn trong artifacts/).
 # - v2 (Tái cấu trúc nâng cao: patch 16x16, Pre-LN, View Embedding, Disease-Query MLC,
 #   Relational Memory MLN, Region-Token ITM, MLC Conditioning và Asymmetric Loss).
 
@@ -53,6 +55,41 @@ class ModelConfig:
     itm_mode: str = "cls_cosine"   # "cls_cosine" (v1) hoặc "region_token" (v2: Patch-to-Token Temporal Alignment)
     use_paired_views: bool = True  # Sử dụng cặp 2 góc chụp (Frontal + Lateral)
     temporal_alpha: float = 0.5    # Trọng số thời gian (N_r - i + 1)^(-alpha)
+
+    @classmethod
+    def paper(cls, **overrides) -> "ModelConfig":
+        """Cấu hình chuẩn bài báo IEEE TMI 2022 (Pure Transformer, 2 góc chụp = 392 patches)."""
+        cfg = cls(
+            img_size=448,
+            patch_size=32,
+            in_channels=1,
+            encoder_backbone="vit",
+            encoder_pretrained=False,
+            use_view_embedding=False,
+            use_pre_ln=True,
+            use_mlc_conditioning=False,
+            num_disease_prompts=4,
+            mlc_head_type="cls",
+            d_model=512,
+            nhead=8,
+            num_encoder_layers=3,
+            num_decoder_layers=3,
+            dim_feedforward=2048,
+            dropout=0.1,
+            max_seq_len=60,
+            num_mlc_labels=65,
+            loss_mlc_type="bce",
+            memory_dim=64,
+            use_relational_memory=True,
+            itm_dim=512,
+            itm_mode="cls_cosine",
+            use_paired_views=True,
+            temporal_alpha=0.5,
+        )
+        for k, v in overrides.items():
+            if hasattr(cfg, k):
+                setattr(cfg, k, v)
+        return cfg
 
     @classmethod
     def v2_unified(cls, **overrides) -> "ModelConfig":

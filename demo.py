@@ -409,7 +409,7 @@ def _load_single_model(key: str, cfg: dict, device: torch.device) -> dict:
         mcfg.pad_idx = pad_idx
         mcfg.num_mlc_labels = num_classes
 
-        # Auto-detect v1/v2 architecture fields from saved config or state_dict shapes
+        # Auto-detect v1/v2/paper architecture fields from saved config or state_dict shapes
         if isinstance(saved_mcfg, dict):
             for attr in (
                 "img_size", "patch_size", "d_model", "nhead", "num_encoder_layers",
@@ -417,9 +417,11 @@ def _load_single_model(key: str, cfg: dict, device: torch.device) -> dict:
                 "use_mlc_conditioning", "num_disease_prompts", "encoder_backbone",
                 "encoder_pretrained", "use_view_embedding", "use_pre_ln",
                 "mlc_head_type", "use_relational_memory", "itm_mode", "loss_mlc_type",
+                "use_paired_views", "temporal_alpha",
             ):
                 if attr in saved_mcfg:
                     setattr(mcfg, attr, saved_mcfg[attr])
+        mcfg.use_paired_views = True
 
         if "encoder.pos_embed" in state:
             num_pos = int(state["encoder.pos_embed"].shape[1]) - 1
@@ -811,7 +813,11 @@ def create_attention_overlay(
     disease_strength = 1.0
     if hasattr(model, "get_disease_attention"):
         disease_grid, probs = model.get_disease_attention(images, threshold=0.35)
-        if probs.numel() >= 13:
+        if probs.size(-1) == 65:
+            probs_14 = _map_archive_to_core(probs[0].detach().cpu().numpy())
+            max_abn = float(probs_14[:12].max())
+            disease_strength = float(np.clip(0.35 + 0.65 * (max_abn / 0.65), 0.38, 1.0))
+        elif probs.numel() >= 13:
             max_abn = float(probs[0, :12].max().item())
             disease_strength = float(np.clip(0.35 + 0.65 * (max_abn / 0.65), 0.38, 1.0))
 

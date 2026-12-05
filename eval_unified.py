@@ -143,16 +143,43 @@ def main():
     saved_mcfg = ckpt.get("model_config", {}) if isinstance(ckpt, dict) else {}
 
     mcfg = ModelConfig()
-    for k, v in saved_mcfg.items():
-        if hasattr(mcfg, k):
-            setattr(mcfg, k, v)
+    if isinstance(saved_mcfg, dict):
+        for k, v in saved_mcfg.items():
+            if hasattr(mcfg, k):
+                setattr(mcfg, k, v)
+    if "mlc_head.disease_queries" in state:
+        mcfg.mlc_head_type = "disease_query"
+        mcfg.num_mlc_labels = int(state["mlc_head.disease_queries"].shape[1])
+    elif "mlc_head.proj.weight" in state:
+        mcfg.num_mlc_labels = int(state["mlc_head.proj.weight"].shape[0])
+    elif isinstance(ckpt, dict) and "num_classes" in ckpt:
+        mcfg.num_mlc_labels = int(ckpt["num_classes"])
+    if any("rel_memory" in k for k in state):
+        mcfg.use_relational_memory = True
+    if any("mlc_proj" in k for k in state):
+        mcfg.use_mlc_conditioning = True
+    if "encoder.view_embed" in state:
+        mcfg.use_view_embedding = True
+    if "encoder.pos_embed" in state:
+        num_pos = int(state["encoder.pos_embed"].shape[1]) - 1
+        if num_pos == (mcfg.img_size // 16) ** 2:
+            mcfg.patch_size = 16
+        elif num_pos == (mcfg.img_size // 32) ** 2:
+            mcfg.patch_size = 32
     mcfg.vocab_size = len(tokenizer)
     mcfg.pad_idx = tokenizer.vocab.get("<pad>", 0)
+    mcfg.use_paired_views = True
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = MulticriteriaTransformer(mcfg, TrainConfig()).to(device)
     model.load_state_dict(state, strict=False)
     model.eval()
+    patches_total = (mcfg.img_size // mcfg.patch_size) ** 2 * (2 if mcfg.use_paired_views else 1)
+    print(
+        f"[Eval Config] patch={mcfg.patch_size} ({patches_total} patches) | pre_ln={mcfg.use_pre_ln} | "
+        f"rel_mem={mcfg.use_relational_memory} | paired_views={mcfg.use_paired_views} | "
+        f"mlc={mcfg.mlc_head_type} ({mcfg.num_mlc_labels})"
+    )
 
     ds = IUXrayDataset(
         os.path.join(args.data_dir, f"processed_{args.split}.json"),
@@ -160,6 +187,7 @@ def main():
         max_len=mcfg.max_seq_len,
         img_size=mcfg.img_size,
         augment=False,
+        use_paired_views=True,
     )
     loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, num_workers=2)
 
