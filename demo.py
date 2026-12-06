@@ -115,8 +115,8 @@ st.set_page_config(
 
 st.markdown("""
 <style>
-section[data-testid="stSidebar"], button[data-testid="collapsedControl"] { display: none !important; }
-header[data-testid="stHeader"] { height: 0.25rem !important; min-height: 0.25rem !important; background: #FFFFFF !important; }
+section[data-testid="stSidebar"], button[data-testid="collapsedControl"],
+header[data-testid="stHeader"], div[data-testid="stToolbar"] { display: none !important; height: 0 !important; }
 .stApp, section[data-testid="stAppViewContainer"], div[data-testid="stMain"] {
     background: #FFFFFF !important;
     color: #0F172A !important;
@@ -192,10 +192,12 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
     background: #F8FAFC !important;
     border: 1px solid #CBD5E1 !important;
     border-radius: 9px !important;
-    padding: 0.55rem 0.8rem !important;
+    padding: 0.45rem 0.72rem !important;
 }
+div[data-testid="stMainBlockContainer"],
+.stMainBlockContainer,
 .main .block-container {
-    padding: 0.35rem 1.25rem 0.65rem 1.25rem !important;
+    padding: 0.35rem 1.15rem 0.45rem 1.15rem !important;
     max-width: 1460px;
     margin: auto;
 }
@@ -277,18 +279,75 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
     font-weight: 600;
     margin: 0 4px 4px 0;
 }
-/* Compact vertical image height so stacked Frontal + Lateral and Heatmap fit cleanly on 1 viewport */
-div[data-testid="stImage"] img {
-    height: 255px !important;
-    max-height: 265px !important;
+/* Compact vertical image height in main workspace only; allow full expansion in fullscreen & dialog */
+div[data-testid="stMainBlockContainer"] div[data-testid="stFullScreenFrame"]:not(:has(button[aria-label^="Close fullscreen"])) div[data-testid="stImage"] img {
+    height: 230px !important;
+    max-height: 240px !important;
     width: 100% !important;
     object-fit: contain !important;
     background: #0F172A !important;
     border-radius: 8px !important;
 }
-/* Highest CSS specificity on Analyze button so stMarkdownContainer p never turns button text black */
-.stApp div[data-testid="stButton"] button,
-.stApp div[data-testid="stButton"] > button {
+/* Keep image fullscreen toolbar visible and crisp */
+div[data-testid="stFullScreenFrame"] div[data-testid="stElementToolbar"] {
+    opacity: 0.92 !important;
+    background: rgba(255, 255, 255, 0.92) !important;
+    border: 1px solid #CBD5E1 !important;
+    border-radius: 6px !important;
+    color: #0F172A !important;
+}
+div[data-testid="stFullScreenFrame"] div[data-testid="stElementToolbar"] svg {
+    color: #0F172A !important;
+    fill: #0F172A !important;
+}
+/* Native Streamlit fullscreen frame: expand image to fill viewport */
+div[data-testid="stFullScreenFrame"]:has(button[aria-label^="Close fullscreen"]) {
+    background: #0F172A !important;
+    padding: 3.25rem 1.25rem 1.25rem 1.25rem !important;
+}
+div[data-testid="stFullScreenFrame"]:has(button[aria-label^="Close fullscreen"]) div[data-testid="stImage"] {
+    width: 100% !important;
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: center !important;
+}
+div[data-testid="stFullScreenFrame"]:has(button[aria-label^="Close fullscreen"]) div[data-testid="stImage"] img {
+    height: 84vh !important;
+    max-height: 86vh !important;
+    width: auto !important;
+    max-width: 96vw !important;
+    object-fit: contain !important;
+    background: #0F172A !important;
+    border-radius: 8px !important;
+}
+div[data-testid="stFullScreenFrame"]:has(button[aria-label^="Close fullscreen"]) div[data-testid="stImageCaption"] {
+    color: #E2E8F0 !important;
+}
+/* Fullscreen heatmap modal dialog (target both Modal wrapper and role=dialog container) */
+div[data-testid="stDialog"] > div,
+div[data-testid="stDialog"] [role="dialog"] {
+    width: 96vw !important;
+    max-width: 96vw !important;
+    max-height: 95vh !important;
+    background: #FFFFFF !important;
+    color: #0F172A !important;
+}
+div[data-testid="stDialog"] [role="dialog"] p,
+div[data-testid="stDialog"] [role="dialog"] label,
+div[data-testid="stDialog"] [role="dialog"] span {
+    color: #0F172A !important;
+}
+div[data-testid="stDialog"] div[data-testid="stFullScreenFrame"]:not(:has(button[aria-label^="Close fullscreen"])) div[data-testid="stImage"] img {
+    height: auto !important;
+    max-height: 75vh !important;
+    width: 100% !important;
+    object-fit: contain !important;
+    background: #0F172A !important;
+    border-radius: 10px !important;
+}
+/* Highest CSS specificity on primary Analyze button so stMarkdownContainer p never turns button text black */
+.stApp div[data-testid="stButton"] button[data-testid="stBaseButton-primary"],
+.stApp div[data-testid="stButton"] > button[data-testid="stBaseButton-primary"] {
     background-color: #1D4ED8 !important;
     background: #1D4ED8 !important;
     color: #FFFFFF !important;
@@ -299,19 +358,44 @@ div[data-testid="stImage"] img {
     width: 100% !important;
     margin-bottom: 0.4rem !important;
 }
-.stApp div[data-testid="stButton"] button *,
-.stApp div[data-testid="stButton"] button p,
-.stApp div[data-testid="stButton"] button span,
-.stApp div[data-testid="stButton"] button [data-testid="stMarkdownContainer"],
-.stApp div[data-testid="stButton"] button [data-testid="stMarkdownContainer"] p {
+.stApp div[data-testid="stButton"] button[data-testid="stBaseButton-primary"] *,
+.stApp div[data-testid="stButton"] button[data-testid="stBaseButton-primary"] p,
+.stApp div[data-testid="stButton"] button[data-testid="stBaseButton-primary"] span,
+.stApp div[data-testid="stButton"] button[data-testid="stBaseButton-primary"] [data-testid="stMarkdownContainer"],
+.stApp div[data-testid="stButton"] button[data-testid="stBaseButton-primary"] [data-testid="stMarkdownContainer"] p {
     color: #FFFFFF !important;
     -webkit-text-fill-color: #FFFFFF !important;
     opacity: 1 !important;
     font-weight: 700 !important;
 }
-.stApp div[data-testid="stButton"] button:hover {
+.stApp div[data-testid="stButton"] button[data-testid="stBaseButton-primary"]:hover {
     background-color: #1E40AF !important;
     background: #1E40AF !important;
+}
+/* Secondary action button (e.g. fullscreen heatmap button) */
+.stApp div[data-testid="stButton"] button[data-testid="stBaseButton-secondary"],
+.stApp div[data-testid="stButton"] > button[data-testid="stBaseButton-secondary"] {
+    background-color: #F1F5F9 !important;
+    background: #F1F5F9 !important;
+    color: #0F172A !important;
+    border: 1px solid #94A3B8 !important;
+    border-radius: 8px !important;
+    padding: 0.36rem 0.85rem !important;
+    font-weight: 600 !important;
+    width: 100% !important;
+    margin-top: 0.25rem !important;
+}
+.stApp div[data-testid="stButton"] button[data-testid="stBaseButton-secondary"] *,
+.stApp div[data-testid="stButton"] button[data-testid="stBaseButton-secondary"] p {
+    color: #0F172A !important;
+    -webkit-text-fill-color: #0F172A !important;
+    opacity: 1 !important;
+    font-weight: 600 !important;
+}
+.stApp div[data-testid="stButton"] button[data-testid="stBaseButton-secondary"]:hover {
+    background-color: #E2E8F0 !important;
+    background: #E2E8F0 !important;
+    border-color: #64748B !important;
 }
 div[data-testid="stTextArea"] textarea:disabled {
     background: #F8FAFC !important;
@@ -1076,6 +1160,50 @@ def _load_gt_index():
         except Exception as exc:
             print(f"[GT Loader] mimic/{split_name} error: {exc}")
 
+    # ── 4. unified_10_diseased_demo: renamed CASE_01..CASE_10 ground truth ───
+    demo_gt_candidates = [
+        GT_DIR / "demo_10_diseased_cases_ground_truth.json",
+        BASE_DIR / "unified_10_diseased_demo" / "demo_10_diseased_cases_ground_truth.json",
+        BASE_DIR.parent / "unified_10_diseased_demo" / "demo_10_diseased_cases_ground_truth.json",
+        Path.home() / "DACN" / "unified_10_diseased_demo" / "demo_10_diseased_cases_ground_truth.json",
+    ]
+    for demo_gt_path in demo_gt_candidates:
+        if not demo_gt_path.is_file():
+            continue
+        try:
+            with open(demo_gt_path, "r", encoding="utf-8") as f:
+                demo_cases = json.load(f)
+            src_map = {
+                "timphoi": "IU-Xray (TimPhoi)",
+                "archive": "IU X-Ray Archive",
+                "mimic": "MIMIC-CXR",
+            }
+            for item in demo_cases:
+                cid = str(item.get("case_id", "")).strip()
+                report_text = str(item.get("doctor_report", "")).strip()
+                findings_text, impression_text = _parse_verbatim_sections(report_text)
+                ds_key = str(item.get("dataset_source", "")).strip().lower()
+                record = {
+                    "dataset": src_map.get(ds_key, ds_key or "Demo"),
+                    "split": "demo",
+                    "uid": cid,
+                    "findings": findings_text,
+                    "impression": impression_text,
+                    "raw": report_text,
+                }
+                _add_exact(cid, record)
+                for img_key in ("frontal_image", "lateral_image"):
+                    fname = str(item.get(img_key, "")).strip()
+                    if fname:
+                        p = Path(fname)
+                        no_ext = re.sub(r"\.(?:dcm\.)?(?:png|jpe?g|bmp|tiff?)$", "", p.name.lower())
+                        _add_exact(p.name, record)
+                        _add_exact(p.stem, record)
+                        _add_exact(no_ext, record)
+        except Exception as exc:
+            print(f"[GT Loader] demo_10_diseased_cases error: {exc}")
+        break
+
     return exact_index, prefix_index
 
 
@@ -1123,23 +1251,59 @@ def lookup_ground_truth(uploaded_filename: str) -> dict | None:
     return None
 
 
+@st.dialog("🔥 Bản đồ nhiệt Attention Heatmap (Toàn màn hình)", width="large")
+def show_fullscreen_heatmap_dialog(
+    pil_frontal: Image.Image,
+    heatmap_image: Image.Image,
+    uploaded_filename: str,
+    selected_model: str,
+    detected_tags: list[tuple[str, float]],
+) -> None:
+    """Display the Attention Heatmap in a full-viewport clinical inspection dialog."""
+    badges_html = f'<span class="dataset-badge">Mô hình: {selected_model or "Transformer"}</span>'
+    for d_name, d_prob in detected_tags[:6]:
+        badges_html += f'<span class="split-badge">{d_name}: {d_prob:.0%}</span>'
+    st.markdown(badges_html, unsafe_allow_html=True)
+
+    view_mode = st.radio(
+        "Chế độ hiển thị",
+        options=["🔥 Chỉ Heatmap (Toàn màn hình)", "🩻 Đối chiếu Frontal & Heatmap"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="fullscreen_heatmap_view_mode",
+    )
+
+    if view_mode == "🔥 Chỉ Heatmap (Toàn màn hình)":
+        st.image(
+            heatmap_image,
+            caption=f"Attention Heatmap · {uploaded_filename} · Đỏ/Cam = mức chú ý cao · Vàng nhạt = trung bình · Trong suốt = nền",
+            use_container_width=True,
+        )
+    else:
+        d_col1, d_col2 = st.columns(2, gap="medium")
+        with d_col1:
+            st.markdown('<div class="sub-label">🩻 Phim X-quang Thẳng (Frontal)</div>', unsafe_allow_html=True)
+            st.image(pil_frontal, caption=uploaded_filename, use_container_width=True)
+        with d_col2:
+            st.markdown('<div class="sub-label">🔥 Bản đồ nhiệt (Attention Heatmap)</div>', unsafe_allow_html=True)
+            st.image(
+                heatmap_image,
+                caption="Đỏ/Cam = mức chú ý cao · Vàng nhạt = trung bình · Trong suốt = nền",
+                use_container_width=True,
+            )
+
+
 # ─── MAIN APP ────────────────────────────────────────────────────────────────────
 def main():
-    # 2-column side-by-side comparison: Left = Upload + Vertical Views & Heatmap (0.95), Right = Reports Comparison (1.05)
+    # 2-column side-by-side comparison: Left = Upload + Vertical Views & Heatmap (0.95), Right = Reports Comparison + Analyze Button (1.05)
     col_left, col_right = st.columns([0.95, 1.05], gap="medium")
 
     # ══════════════════════════════════════════════════════════════════════════
-    # CỘT TRÁI: Tải ảnh, 2 mặt ảnh xếp dọc & Attention Heatmap sau phân tích
+    # CỘT TRÁI: Tải ảnh ở góc trên-trái, 2 mặt ảnh xếp dọc & Attention Heatmap
     # ══════════════════════════════════════════════════════════════════════════
     with col_left:
         with st.container(border=True):
-            st.markdown('<div class="section-title">📂 Tải phim &amp; Phân tích</div>', unsafe_allow_html=True)
-            analyze_clicked = st.button(
-                "🔬 Phân tích & Sinh Báo cáo X-Quang",
-                key="run_analysis",
-                type="primary",
-            )
-
+            st.markdown('<div class="section-title">📂 Tải phim X-Quang</div>', unsafe_allow_html=True)
             up_col1, up_col2 = st.columns(2, gap="small")
             with up_col1:
                 frontal_file = st.file_uploader(
@@ -1179,7 +1343,120 @@ def main():
             st.session_state.pop("uploaded_sig", None)
             st.session_state.pop("diagnosis", None)
 
-        # Run inference on button click BEFORE rendering visuals and right-column reports
+        # Display 2 uploaded radiograph views stacked vertically; show Attention Heatmap beside them after Analyze
+        dx = st.session_state.get("diagnosis", {})
+        heatmap_image = dx.get("heatmap_image")
+
+        if pil_frontal is not None and heatmap_image is not None:
+            v_col, hm_col = st.columns(2, gap="small")
+            with v_col:
+                st.markdown('<div class="sub-label">🩻 Phim X-quang Thẳng (Frontal)</div>', unsafe_allow_html=True)
+                st.image(pil_frontal, caption=uploaded_filename, use_container_width=True)
+                if pil_lateral is not None:
+                    st.markdown('<div class="sub-label">🩻 Phim X-quang Nghiêng (Lateral)</div>', unsafe_allow_html=True)
+                    st.image(pil_lateral, caption=lateral_file.name, use_container_width=True)
+            with hm_col:
+                st.markdown('<div class="sub-label">🔥 Bản đồ nhiệt (Attention Heatmap)</div>', unsafe_allow_html=True)
+                st.image(
+                    heatmap_image,
+                    caption="Thang màu nhiệt: Đỏ/Cam = mức chú ý cao · Vàng nhạt = trung bình · Trong suốt = nền",
+                    use_container_width=True,
+                )
+                if st.button(
+                    "🔍 Phóng to Heatmap toàn màn hình",
+                    key="open_fullscreen_heatmap",
+                    type="secondary",
+                    use_container_width=True,
+                ):
+                    show_fullscreen_heatmap_dialog(
+                        pil_frontal=pil_frontal,
+                        heatmap_image=heatmap_image,
+                        uploaded_filename=uploaded_filename,
+                        selected_model=dx.get("selected_model", ""),
+                        detected_tags=dx.get("detected_tags", []),
+                    )
+        elif pil_frontal is not None:
+            st.markdown('<div class="sub-label">🩻 Phim X-quang Thẳng (Frontal)</div>', unsafe_allow_html=True)
+            st.image(pil_frontal, caption=uploaded_filename, use_container_width=True)
+            if pil_lateral is not None:
+                st.markdown('<div class="sub-label">🩻 Phim X-quang Nghiêng (Lateral)</div>', unsafe_allow_html=True)
+                st.image(pil_lateral, caption=lateral_file.name, use_container_width=True)
+            st.info("ℹ️ Nhấn **🔬 Phân tích & Sinh Báo cáo X-Quang** ở dưới Khung 2 để tạo Attention Heatmap và báo cáo AI.")
+        else:
+            st.markdown(
+                '<div class="img-placeholder">Chưa có phim X-quang.<br>Hãy tải lên phim Thẳng (Frontal) và tùy chọn phim Nghiêng (Lateral) ở trên.</div>',
+                unsafe_allow_html=True,
+            )
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # CỘT PHẢI: Đối chiếu Báo cáo gốc của Bác sĩ vs. Báo cáo Mô hình AI + Nút Phân tích
+    # ══════════════════════════════════════════════════════════════════════════
+    with col_right:
+        # Khung 1: Ground Truth Doctor Report
+        with st.container(border=True):
+            st.markdown('<div class="section-title">🩺 Khung 1 — Báo cáo gốc của Bác sĩ (Ground Truth)</div>', unsafe_allow_html=True)
+
+            fname_to_lookup = uploaded_filename or st.session_state.get("diagnosis", {}).get("uploaded_fname", "")
+            gt_record = lookup_ground_truth(fname_to_lookup) if fname_to_lookup else None
+
+            if gt_record is not None:
+                ds_name = gt_record["dataset"]
+                split_name = gt_record["split"].upper()
+                st.markdown(
+                    f'<span class="dataset-badge">Bộ dữ liệu: {ds_name}</span>'
+                    f'<span class="split-badge">Tập: {split_name}</span>',
+                    unsafe_allow_html=True,
+                )
+                st.markdown('<div class="sub-label">FINDINGS (Bác sĩ):</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="gt-box">{gt_record["findings"]}</div>', unsafe_allow_html=True)
+                st.markdown('<div class="sub-label">IMPRESSION (Bác sĩ):</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="gt-box">{gt_record["impression"]}</div>', unsafe_allow_html=True)
+            elif fname_to_lookup:
+                st.info(
+                    f"ℹ️ Ảnh **{fname_to_lookup}** không có trong tập dữ liệu gốc "
+                    "(`MIMIC-CXR`, `IU X-Ray Archive`, `IU-Xray TimPhoi`)."
+                )
+            else:
+                st.info("ℹ️ Tải lên phim X-quang ở cột trái để tự động tra cứu báo cáo bác sĩ trong `data/ground_truth/`.")
+
+        # Khung 2: Predicted Report by Transformer Model
+        with st.container(border=True):
+            st.markdown('<div class="section-title">🤖 Khung 2 — Báo cáo do Mô hình AI sinh ra (Predicted Report)</div>', unsafe_allow_html=True)
+
+            if "diagnosis" in st.session_state:
+                dx = st.session_state["diagnosis"]
+                structured_en = dx.get("structured_en", split_clinical_report(dx["raw_report"]))
+                selected_lbl = dx.get("selected_model", "")
+                detected_tags = dx.get("detected_tags", [])
+                badges_html = f'<span class="dataset-badge">Mô hình: {selected_lbl}</span>'
+                if detected_tags:
+                    for d_name, d_prob in detected_tags[:5]:
+                        badges_html += f'<span class="split-badge">{d_name}: {d_prob:.0%}</span>'
+                st.markdown(badges_html, unsafe_allow_html=True)
+
+                st.markdown('<div class="sub-label">FINDINGS (Mô hình AI):</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="report-box">{structured_en["findings"]}</div>', unsafe_allow_html=True)
+
+                st.markdown('<div class="sub-label">IMPRESSION (Mô hình AI):</div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="report-box">{structured_en["impression"]}</div>', unsafe_allow_html=True)
+
+                with st.expander("📄 Raw Output nguyên bản", expanded=False):
+                    st.text_area(
+                        label="Raw Output",
+                        value=dx["raw_report"],
+                        height=100,
+                        disabled=True,
+                        key="raw_report_display",
+                        label_visibility="collapsed",
+                    )
+            else:
+                st.info("ℹ️ Nhấn **🔬 Phân tích & Sinh Báo cáo X-Quang** ngay bên dưới để sinh báo cáo đối chiếu.")
+
+        analyze_clicked = st.button(
+            "🔬 Phân tích & Sinh Báo cáo X-Quang",
+            key="run_analysis",
+            type="primary",
+        )
         if analyze_clicked:
             if pil_frontal is None:
                 st.warning("⚠️ Cần tải lên Phim X-quang Thẳng (Frontal) trước khi phân tích.")
@@ -1251,102 +1528,7 @@ def main():
                             "timestamp": datetime.now().strftime("%Y%m%d_%H%M%S"),
                             "uploaded_fname": uploaded_filename,
                         }
-
-        # Display 2 uploaded radiograph views stacked vertically; show Attention Heatmap beside them after Analyze
-        dx = st.session_state.get("diagnosis", {})
-        heatmap_image = dx.get("heatmap_image")
-
-        if pil_frontal is not None and heatmap_image is not None:
-            v_col, hm_col = st.columns(2, gap="small")
-            with v_col:
-                st.markdown('<div class="sub-label">🩻 Phim X-quang Thẳng (Frontal)</div>', unsafe_allow_html=True)
-                st.image(pil_frontal, caption=uploaded_filename, use_container_width=True)
-                if pil_lateral is not None:
-                    st.markdown('<div class="sub-label">🩻 Phim X-quang Nghiêng (Lateral)</div>', unsafe_allow_html=True)
-                    st.image(pil_lateral, caption=lateral_file.name, use_container_width=True)
-            with hm_col:
-                st.markdown('<div class="sub-label">🔥 Bản đồ nhiệt (Attention Heatmap)</div>', unsafe_allow_html=True)
-                st.image(
-                    heatmap_image,
-                    caption="Thang màu nhiệt: Đỏ/Cam = mức chú ý cao · Vàng nhạt = trung bình · Trong suốt = nền",
-                    use_container_width=True,
-                )
-        elif pil_frontal is not None:
-            st.markdown('<div class="sub-label">🩻 Phim X-quang Thẳng (Frontal)</div>', unsafe_allow_html=True)
-            st.image(pil_frontal, caption=uploaded_filename, use_container_width=True)
-            if pil_lateral is not None:
-                st.markdown('<div class="sub-label">🩻 Phim X-quang Nghiêng (Lateral)</div>', unsafe_allow_html=True)
-                st.image(pil_lateral, caption=lateral_file.name, use_container_width=True)
-            st.info("ℹ️ Nhấn **🔬 Phân tích & Sinh Báo cáo X-Quang** ở trên để tạo Attention Heatmap và báo cáo AI.")
-        else:
-            st.markdown(
-                '<div class="img-placeholder">Chưa có phim X-quang.<br>Hãy tải lên phim Thẳng (Frontal) và tùy chọn phim Nghiêng (Lateral) ở trên.</div>',
-                unsafe_allow_html=True,
-            )
-
-    # ══════════════════════════════════════════════════════════════════════════
-    # CỘT PHẢI: Đối chiếu Báo cáo gốc của Bác sĩ vs. Báo cáo Mô hình AI
-    # ══════════════════════════════════════════════════════════════════════════
-    with col_right:
-        # Khung 1: Ground Truth Doctor Report
-        with st.container(border=True):
-            st.markdown('<div class="section-title">🩺 Khung 1 — Báo cáo gốc của Bác sĩ (Ground Truth)</div>', unsafe_allow_html=True)
-
-            fname_to_lookup = uploaded_filename or st.session_state.get("diagnosis", {}).get("uploaded_fname", "")
-            gt_record = lookup_ground_truth(fname_to_lookup) if fname_to_lookup else None
-
-            if gt_record is not None:
-                ds_name = gt_record["dataset"]
-                split_name = gt_record["split"].upper()
-                st.markdown(
-                    f'<span class="dataset-badge">Bộ dữ liệu: {ds_name}</span>'
-                    f'<span class="split-badge">Tập: {split_name}</span>',
-                    unsafe_allow_html=True,
-                )
-                st.markdown('<div class="sub-label">FINDINGS (Bác sĩ):</div>', unsafe_allow_html=True)
-                st.markdown(f'<div class="gt-box">{gt_record["findings"]}</div>', unsafe_allow_html=True)
-                st.markdown('<div class="sub-label">IMPRESSION (Bác sĩ):</div>', unsafe_allow_html=True)
-                st.markdown(f'<div class="gt-box">{gt_record["impression"]}</div>', unsafe_allow_html=True)
-            elif fname_to_lookup:
-                st.info(
-                    f"ℹ️ Ảnh **{fname_to_lookup}** không có trong tập dữ liệu gốc "
-                    "(`MIMIC-CXR`, `IU X-Ray Archive`, `IU-Xray TimPhoi`)."
-                )
-            else:
-                st.info("ℹ️ Tải lên phim X-quang ở cột trái để tự động tra cứu báo cáo bác sĩ trong `data/ground_truth/`.")
-
-        # Khung 2: Predicted Report by Transformer Model
-        with st.container(border=True):
-            st.markdown('<div class="section-title">🤖 Khung 2 — Báo cáo do Mô hình AI sinh ra (Predicted Report)</div>', unsafe_allow_html=True)
-
-            if "diagnosis" in st.session_state:
-                dx = st.session_state["diagnosis"]
-                structured_en = dx.get("structured_en", split_clinical_report(dx["raw_report"]))
-                selected_lbl = dx.get("selected_model", "")
-                detected_tags = dx.get("detected_tags", [])
-                badges_html = f'<span class="dataset-badge">Mô hình: {selected_lbl}</span>'
-                if detected_tags:
-                    for d_name, d_prob in detected_tags[:5]:
-                        badges_html += f'<span class="split-badge">{d_name}: {d_prob:.0%}</span>'
-                st.markdown(badges_html, unsafe_allow_html=True)
-
-                st.markdown('<div class="sub-label">FINDINGS (Mô hình AI):</div>', unsafe_allow_html=True)
-                st.markdown(f'<div class="report-box">{structured_en["findings"]}</div>', unsafe_allow_html=True)
-
-                st.markdown('<div class="sub-label">IMPRESSION (Mô hình AI):</div>', unsafe_allow_html=True)
-                st.markdown(f'<div class="report-box">{structured_en["impression"]}</div>', unsafe_allow_html=True)
-
-                with st.expander("📄 Raw Output nguyên bản", expanded=False):
-                    st.text_area(
-                        label="Raw Output",
-                        value=dx["raw_report"],
-                        height=100,
-                        disabled=True,
-                        key="raw_report_display",
-                        label_visibility="collapsed",
-                    )
-            else:
-                st.info("ℹ️ Nhấn **🔬 Phân tích & Sinh Báo cáo X-Quang** ở cột trái để sinh báo cáo đối chiếu.")
+                        st.rerun()
 
 
 if __name__ == "__main__":

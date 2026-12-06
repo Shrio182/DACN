@@ -43,10 +43,11 @@ def format_clinical_report(raw_text: str) -> str:
     compound_predecessors = {
         "heart": {"normal", "enlarged", "large"},
         "cardiomegaly": {"mild", "moderate", "borderline"},
-        "consolidation": {"focal", "lobar", "airspace"},
+        "consolidation": {"focal", "lobar", "airspace", "pulmonary"},
         "edema": {"pulmonary"},
-        "effusion": {"pleural"},
-        "pneumothorax": {"small", "large", "left", "right"},
+        "effusion": {"pleural", "small", "large", "bilateral", "left", "right", "residual", "visible", "definite"},
+        "pleural": {"small", "large", "bilateral", "left", "right", "visible", "definite"},
+        "pneumothorax": {"small", "large", "left", "right", "apical", "visible", "definite", "residual"},
         "acute": {"no"},
     }
     insertion_points = set()
@@ -58,6 +59,10 @@ def format_clinical_report(raw_text: str) -> str:
                 article = re.search(r"\b(the|a|an)\s+$", text[:start], re.IGNORECASE)
                 if article:
                     start -= len(article.group(0))
+            if landmark in {"osseous", "bony structures"}:
+                vis_prefix = re.search(r"\b(?:the\s+)?visualized\s+$", text[:start], re.IGNORECASE)
+                if vis_prefix:
+                    start -= len(vis_prefix.group(0))
             prefix = text[:start]
             if prefix.endswith(". ") or not prefix:
                 continue
@@ -73,11 +78,13 @@ def format_clinical_report(raw_text: str) -> str:
                 if words[-2:] == ["no", "focal"]:
                     continue
             # Preserve negated pathology lists (e.g., "no pneumonia effusions edema pneumothorax ...")
-            if landmark in {"pneumothorax", "pneumonia", "consolidation", "edema", "effusion", "cardiomegaly"}:
-                last_clause = previous.split(".")[-1].lower()
-                if re.search(r"\b(?:no|without|nor)\b", last_clause) and not re.search(
-                    r"\b(?:is|are|was|were|seen|identified|present|noted)\b",
-                    last_clause.split("no")[-1] if "no" in last_clause else last_clause,
+            if landmark in {"pleural", "pneumothorax", "pneumonia", "consolidation", "edema", "effusion", "cardiomegaly"}:
+                recent_cut = max([p for p in insertion_points if p < start], default=0)
+                last_clause = previous[recent_cut:].split(".")[-1].lower()
+                neg_split = re.split(r"\b(?:no|without|nor|negative for|free of|clear of)\b", last_clause)
+                if len(neg_split) > 1 and not re.search(
+                    r"\b(?:is|are|was|were|seen|identified|present|noted|demonstrated)\b",
+                    neg_split[-1],
                 ):
                     continue
 
