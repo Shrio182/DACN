@@ -78,19 +78,51 @@ KEYWORDS = {
 }
 
 NEGATION_PREFIX_RE = re.compile(
-    r"\b(?:no|not|without|nor|negative for|clear of|free of|absence of|"
-    r"no evidence of|without evidence of|resolved|resolution of|ruled out|unlikely)\b"
+    r"\b(?:no|not|without|nor|neither|negative\s+for|clear\s+of|free\s+of|absence\s+of|"
+    r"no\s+evidence\s+of|without\s+evidence\s+of|resolved|resolution\s+of|ruled\s+out|unlikely|absent)\b"
 )
-NORMAL_SENTENCE_RE = re.compile(
-    r"\b(?:within normal limits|unremarkable|lungs are clear|no acute|"
-    r"normal heart size|heart size is normal|no focal|normal chest)\b"
+CONTRAST_SPLIT_RE = re.compile(
+    r"\b(?:but|however|except|although|though|whereas|while)\b"
 )
+CLAUSE_BREAK_AFTER_NEG_RE = re.compile(
+    r"(?:\b(?:is|are|was|were|seen|noted|present|identified|demonstrated|evident|detected|remains|persists)\s*,|"
+    r",\s*there\s+(?:is|are|was|were)\b)"
+)
+POST_NEGATION_RE = re.compile(
+    r"^(?:[^,.;!?]{0,40})\b(?<!not\s)(?:resolved|cleared|unlikely|absent|ruled\s+out|"
+    r"considered\s+less\s+likely|less\s+likely|is\s+not\s+(?:seen|identified|present|evident|demonstrated|noted|detected)|"
+    r"are\s+not\s+(?:seen|identified|present|evident|demonstrated|noted|detected)|"
+    r"not\s+(?:seen|identified|present|evident|demonstrated|noted|detected))\b"
+)
+POST_NEGATION_DOUBLE_RE = re.compile(
+    r"^(?:[^,.;!?]{0,40})\b(?:not\s+(?:excluded|ruled\s+out|resolved)|cannot\s+be\s+excluded)\b"
+)
+
+
+def _is_negated_occurrence(subclause: str, start: int, end: int) -> bool:
+    """Kiểm tra ngữ cảnh phủ định trước và sau từ khóa trong cùng mệnh đề (không bị ngắt bởi dấu phẩy liệt kê)."""
+    prefix = subclause[:start]
+    neg_matches = list(NEGATION_PREFIX_RE.finditer(prefix))
+    if neg_matches:
+        last_neg = neg_matches[-1]
+        between = prefix[last_neg.end():]
+        # Dấu phẩy liệt kê ("no consolidation, pneumothorax, or pleural effusion") vẫn giữ nguyên phủ định;
+        # chỉ ngắt phủ định khi có mệnh đề khẳng định mới sau dấu phẩy (vd: "no effusion is seen, mild cardiomegaly...").
+        if not CLAUSE_BREAK_AFTER_NEG_RE.search(between):
+            return True
+
+    suffix = subclause[end:]
+    if POST_NEGATION_DOUBLE_RE.search(suffix):
+        return False
+    if POST_NEGATION_RE.search(suffix):
+        return True
+    return False
 
 
 def rule_based_label(report: str) -> list[float]:
     """
-    Phân tích báo cáo tiếng Anh theo từng câu và trả về vector 14 phần tử [0.0/1.0]
-    khớp chuẩn CANONICAL_CHEXPERT_14 (tự bật No Finding = 1 nếu không có bệnh lý 0..12).
+    Phân tích báo cáo tiếng Anh theo từng câu/mệnh đề và trả về vector 14 phần tử [0.0/1.0]
+    khớp chuẩn CANONICAL_CHEXPERT_14 (tự bật No Finding = 1 nếu không có bệnh lý 0..11).
     """
     text = re.sub(r"\s+", " ", (report or "").lower()).strip()
     labels = [0.0] * len(CANONICAL_CHEXPERT_14)
@@ -100,26 +132,19 @@ def rule_based_label(report: str) -> list[float]:
 
     sentences = [s.strip() for s in re.split(r"[.;!?]+", text) if s.strip()]
     for sent in sentences:
-        if NORMAL_SENTENCE_RE.search(sent) and "except" not in sent and "however" not in sent:
-            # Nếu câu thuần bình thường mà không có mệnh đề ngoại lệ -> bỏ qua các từ khóa bệnh bên trong
-            if not any(k in sent for k in ("cardiomegaly", "pneumonia", "edema", "fracture", "nodule", "catheter", "pacemaker", "sternotomy", "clips")):
-                continue
-
-        for idx, cls_name in enumerate(CANONICAL_CHEXPERT_14[:-1]):
-            if labels[idx] == 1.0:
-                continue
-            for kw in KEYWORDS[cls_name]:
-                for m in re.finditer(rf"\b{re.escape(kw)}\b", sent):
-                    # Kiểm tra ngữ cảnh phủ định từ đầu mệnh đề gần nhất đến trước từ khóa
-                    clause_start = max(sent.rfind(",", 0, m.start()), 0)
-                    prefix = sent[clause_start:m.start()]
-                    # Nếu trước từ khóa có phủ định (và không bị ngắt bởi "except"/"but")
-                    if NEGATION_PREFIX_RE.search(prefix) and not re.search(r"\b(?:but|however|except)\b", prefix):
-                        continue
-                    labels[idx] = 1.0
-                    break
+        subclauses = [sc.strip() for sc in CONTRAST_SPLIT_RE.split(sent) if sc.strip()]
+        for sub in subclauses:
+            for idx, cls_name in enumerate(CANONICAL_CHEXPERT_14[:-1]):
                 if labels[idx] == 1.0:
-                    break
+                    continue
+                for kw in KEYWORDS[cls_name]:
+                    for m in re.finditer(rf"\b{re.escape(kw)}\b", sub):
+                        if _is_negated_occurrence(sub, m.start(), m.end()):
+                            continue
+                        labels[idx] = 1.0
+                        break
+                    if labels[idx] == 1.0:
+                        break
 
     # No Finding = 1 nếu không phát hiện bệnh lý nào trong 12 nhóm đầu (0..11; Support Devices có thể đi kèm bình thường)
     if sum(labels[:12]) == 0.0:

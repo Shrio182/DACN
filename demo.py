@@ -552,6 +552,8 @@ def _load_single_model(key: str, cfg: dict, device: torch.device) -> dict:
             "num_classes": num_classes,
             "label": cfg["label"],
             "weight": cfg["weight"],
+            "loss_mlc_type": mcfg.loss_mlc_type,
+            "patch_size": mcfg.patch_size,
         }
     except Exception as ex:
         return {"error": str(ex), "traceback": traceback.format_exc(), "label": cfg["label"]}
@@ -595,13 +597,14 @@ def run_model_inference(entry: dict, frontal_tensor: torch.Tensor, lateral_tenso
     else:
         images = torch.stack([frontal.squeeze(0), frontal.squeeze(0)], dim=0).unsqueeze(0)
 
+    beam_size = 1 if (device.type == "cpu" and entry.get("patch_size", 32) <= 16) else 3
     with torch.no_grad():
         out_ids = model.generate(
             images,
             bos_idx=bos,
             eos_idx=eos,
             max_len=60,
-            beam_size=3,
+            beam_size=beam_size,
             repetition_penalty=1.20,
             visual_guidance=0.8,
             no_repeat_ngram_size=3,
@@ -896,14 +899,19 @@ def create_attention_overlay(
     disease_grid = None
     disease_strength = 1.0
     if hasattr(model, "get_disease_attention"):
-        disease_grid, probs = model.get_disease_attention(images, threshold=0.35)
+        is_asl = getattr(model, "loss_mlc_type", "bce") == "asl"
+        attn_threshold = 0.60 if is_asl else 0.35
+        disease_grid, probs = model.get_disease_attention(images, threshold=attn_threshold)
         if probs.size(-1) == 65:
             probs_14 = _map_archive_to_core(probs[0].detach().cpu().numpy())
             max_abn = float(probs_14[:12].max())
             disease_strength = float(np.clip(0.35 + 0.65 * (max_abn / 0.65), 0.38, 1.0))
         elif probs.numel() >= 13:
             max_abn = float(probs[0, :12].max().item())
-            disease_strength = float(np.clip(0.35 + 0.65 * (max_abn / 0.65), 0.38, 1.0))
+            if is_asl:
+                disease_strength = float(np.clip(0.38 + 0.62 * ((max_abn - 0.55) / 0.20), 0.38, 1.0))
+            else:
+                disease_strength = float(np.clip(0.35 + 0.65 * (max_abn / 0.65), 0.38, 1.0))
 
     if disease_grid is not None:
         heatmaps = model.encoder.get_attention_heatmap(
@@ -1203,6 +1211,76 @@ def _load_gt_index():
         except Exception as exc:
             print(f"[GT Loader] demo_10_diseased_cases error: {exc}")
         break
+
+    # ── 5. test_pack_timphoi: renamed timphoi_test_01..15 ground truth ───────
+    timphoi_pack_dirs = [
+        GT_DIR,
+        BASE_DIR / "test_pack_timphoi",
+        BASE_DIR.parent / "test_pack_timphoi",
+        Path.home() / "DACN" / "test_pack_timphoi",
+        Path.home() / "Documents" / "TAILIEU" / "test_pack_timphoi",
+    ]
+    tp_loaded = False
+    for tp_dir in timphoi_pack_dirs:
+        tp_demo_path = tp_dir / "demo_15_test_timphoi.json"
+        tp_full_path = tp_dir / "full_test_timphoi.json"
+        if tp_demo_path.is_file():
+            try:
+                with open(tp_demo_path, "r", encoding="utf-8") as f:
+                    tp_cases = json.load(f)
+                for item in tp_cases:
+                    cid = str(item.get("case_id", "")).strip()
+                    report_text = str(item.get("ground_truth_report", "")).strip()
+                    findings_text, impression_text = _parse_verbatim_sections(report_text)
+                    record = {
+                        "dataset": "IU-Xray (TimPhoi)",
+                        "split": "test",
+                        "uid": cid,
+                        "findings": findings_text,
+                        "impression": impression_text,
+                        "raw": report_text,
+                    }
+                    _add_exact(cid, record)
+                    for img_key in ("frontal_image", "lateral_image"):
+                        fname = str(item.get(img_key, "")).strip()
+                        if fname:
+                            p = Path(fname)
+                            no_ext = re.sub(r"\.(?:dcm\.)?(?:png|jpe?g|bmp|tiff?)$", "", p.name.lower())
+                            _add_exact(p.name, record)
+                            _add_exact(p.stem, record)
+                            _add_exact(no_ext, record)
+                tp_loaded = True
+            except Exception as exc:
+                print(f"[GT Loader] demo_15_test_timphoi error: {exc}")
+        elif tp_full_path.is_file():
+            try:
+                with open(tp_full_path, "r", encoding="utf-8") as f:
+                    full_items = json.load(f)
+                # timphoi_test_01..12 = first 12 items with mlc_labels[13]==0; 13..15 = first 3 No Finding items
+                non_nf = [x for x in full_items if len(x.get("mlc_labels", [])) >= 14 and x["mlc_labels"][13] < 0.5][:12]
+                nf = [x for x in full_items if len(x.get("mlc_labels", [])) >= 14 and x["mlc_labels"][13] >= 0.5][:3]
+                for idx_num, item in enumerate(non_nf + nf, start=1):
+                    cid = f"TIMPHOI_TEST_{idx_num:02d}"
+                    report_text = str(item.get("report", "")).strip()
+                    findings_text, impression_text = _parse_verbatim_sections(report_text)
+                    record = {
+                        "dataset": "IU-Xray (TimPhoi)",
+                        "split": "test",
+                        "uid": f"{cid} ({item.get('id', '')})",
+                        "findings": findings_text,
+                        "impression": impression_text,
+                        "raw": report_text,
+                    }
+                    _add_exact(cid, record)
+                    for view in ("frontal", "lateral"):
+                        stem_name = f"timphoi_test_{idx_num:02d}_{view}"
+                        _add_exact(f"{stem_name}.png", record)
+                        _add_exact(stem_name, record)
+                tp_loaded = True
+            except Exception as exc:
+                print(f"[GT Loader] full_test_timphoi error: {exc}")
+        if tp_loaded:
+            break
 
     return exact_index, prefix_index
 
@@ -1511,10 +1589,15 @@ def main():
                                 st.warning(f"⚠️ Lỗi sinh Attention Heatmap: {ex}")
 
                         from data.chexpert_labeler import CANONICAL_CHEXPERT_14
+                        is_asl_active = any(
+                            (all_entries.get(k) or {}).get("loss_mlc_type") == "asl"
+                            for k in results
+                        )
+                        tag_threshold = 0.60 if is_asl_active else 0.35
                         detected_tags = [
                             (CANONICAL_CHEXPERT_14[i], float(mlc_probs[i]))
                             for i in range(min(13, len(mlc_probs)))
-                            if mlc_probs[i] >= 0.35
+                            if mlc_probs[i] >= tag_threshold
                         ]
                         detected_tags.sort(key=lambda x: x[1], reverse=True)
 

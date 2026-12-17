@@ -135,7 +135,15 @@ def compute_macro_f1(y_true: np.ndarray, y_prob: np.ndarray, threshold: float = 
 
 
 @torch.no_grad()
-def evaluate_on_val(model, val_loader, tokenizer, device, stage: str = "joint", max_val_batches: int = 0):
+def evaluate_on_val(
+    model,
+    val_loader,
+    tokenizer,
+    device,
+    stage: str = "joint",
+    max_val_batches: int = 0,
+    mlc_threshold: float = 0.4,
+):
     model.eval()
     bos_idx = tokenizer.vocab[BOS]
     eos_idx = tokenizer.vocab[EOS]
@@ -154,7 +162,7 @@ def evaluate_on_val(model, val_loader, tokenizer, device, stage: str = "joint", 
 
         if stage != "pretrain_mlc":
             out_ids = model.generate(
-                images, bos_idx, eos_idx, beam_size=1, visual_guidance=0.5, repetition_penalty=1.2
+                images, bos_idx, eos_idx, beam_size=1, visual_guidance=0.0, repetition_penalty=1.2
             )
             for i in range(out_ids.size(0)):
                 gts[idx] = [tokenizer.decode(report_ids[i].tolist())]
@@ -163,7 +171,7 @@ def evaluate_on_val(model, val_loader, tokenizer, device, stage: str = "joint", 
 
     y_true = np.concatenate(all_targets, axis=0) if all_targets else np.zeros((0, 1))
     y_prob = np.concatenate(all_probs, axis=0) if all_probs else np.zeros((0, 1))
-    val_mlc_f1 = compute_macro_f1(y_true, y_prob)
+    val_mlc_f1 = compute_macro_f1(y_true, y_prob, threshold=mlc_threshold)
 
     val_cider = 0.0
     if stage != "pretrain_mlc" and idx > 0:
@@ -188,18 +196,27 @@ def _build_weighted_sampler(ds: IUXrayDataset) -> WeightedRandomSampler:
     return WeightedRandomSampler(weights, num_samples=len(weights), replacement=True)
 
 
-def _save_checkpoint(path: str, model: MulticriteriaTransformer, mcfg: ModelConfig, epoch: int, cider: float, f1: float, score: float):
-    torch.save(
-        {
-            "model_state_dict": model.state_dict(),
-            "model_config": asdict(mcfg),
-            "epoch": epoch,
-            "val_cider": cider,
-            "val_mlc_f1": f1,
-            "combined_score": score,
-        },
-        path,
-    )
+def _save_checkpoint(
+    path: str,
+    model: MulticriteriaTransformer,
+    mcfg: ModelConfig,
+    epoch: int,
+    cider: float,
+    f1: float,
+    score: float,
+    extra: dict | None = None,
+):
+    payload = {
+        "model_state_dict": model.state_dict(),
+        "model_config": asdict(mcfg),
+        "epoch": epoch,
+        "val_cider": cider,
+        "val_mlc_f1": f1,
+        "combined_score": score,
+    }
+    if extra:
+        payload.update(extra)
+    torch.save(payload, path)
 
 
 def main():
@@ -212,12 +229,13 @@ def main():
     ap.add_argument("--patch_size", type=int, default=None, help="Ghi đè patch_size (16 hoặc 32)")
     ap.add_argument("--stage", choices=["joint", "pretrain_mlc", "finetune"], default="joint")
     ap.add_argument("--init_ckpt", default="", help="Checkpoint Stage 1 để khởi tạo cho Stage 2 finetune")
+    ap.add_argument("--resume", default="", help="Đường dẫn tới last.pt để huấn luyện tiếp từ epoch đã dừng")
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--batch_size", type=int, default=None)
     ap.add_argument("--accum_steps", type=int, default=1)
     ap.add_argument("--num_workers", type=int, default=2)
     ap.add_argument("--amp", action="store_true")
-    ap.add_argument("--patience", type=int, default=6)
+    ap.add_argument("--patience", type=int, default=0, help="Số epoch không cải thiện thì dừng sớm (0 = tắt dừng sớm, chạy hết --epochs)")
     ap.add_argument("--max_val_batches", type=int, default=0, help="Giới hạn số batch val khi tập val lớn (0 = toàn bộ)")
     ap.add_argument("--no_weighted_sampler", action="store_true")
     args = ap.parse_args()
@@ -344,15 +362,34 @@ def main():
     shutil.copyfile(vocab_path, os.path.join(ckpt_dir, vocab_out_name))
 
     log_path = os.path.join(log_dir, log_out_name)
-    log_file = open(log_path, "w", newline="", encoding="utf-8")
-    log_writer = csv.writer(log_file)
-    log_writer.writerow(["epoch", "avg_loss", "val_cider", "val_mlc_f1", "score", "lr_rest", "time_sec"])
-    log_file.flush()
-
+    start_epoch = 0
     best_score = -1.0
     patience_counter = 0
 
-    for epoch in range(tcfg.epochs):
+    if args.resume and os.path.isfile(args.resume):
+        res_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+        model.load_state_dict(res_ckpt["model_state_dict"], strict=True)
+        if "optimizer_state_dict" in res_ckpt:
+            optimizer.load_state_dict(res_ckpt["optimizer_state_dict"])
+        if scheduler is not None and res_ckpt.get("scheduler_state_dict") is not None:
+            scheduler.load_state_dict(res_ckpt["scheduler_state_dict"])
+        if res_ckpt.get("scaler_state_dict") is not None:
+            scaler.load_state_dict(res_ckpt["scaler_state_dict"])
+        start_epoch = int(res_ckpt.get("epoch", -1)) + 1
+        best_score = float(res_ckpt.get("best_score", res_ckpt.get("combined_score", -1.0)))
+        patience_counter = int(res_ckpt.get("patience_counter", 0))
+        print(f"[Resume] Tiếp tục từ epoch {start_epoch}/{tcfg.epochs} (best_score={best_score:.4f}) từ {args.resume}")
+
+    append_log = bool(start_epoch > 0 and os.path.isfile(log_path))
+    log_file = open(log_path, "a" if append_log else "w", newline="", encoding="utf-8")
+    log_writer = csv.writer(log_file)
+    if not append_log:
+        log_writer.writerow(["epoch", "avg_loss", "val_cider", "val_mlc_f1", "score", "lr_rest", "time_sec"])
+        log_file.flush()
+
+    val_mlc_threshold = 0.60 if mcfg.loss_mlc_type == "asl" else 0.40
+
+    for epoch in range(start_epoch, tcfg.epochs):
         model.train()
         optimizer.zero_grad()
         epoch_start = time.time()
@@ -405,7 +442,13 @@ def main():
         val_cider, val_mlc_f1 = 0.0, 0.0
         if val_loader is not None:
             val_cider, val_mlc_f1 = evaluate_on_val(
-                model, val_loader, tokenizer, device, stage=args.stage, max_val_batches=args.max_val_batches
+                model,
+                val_loader,
+                tokenizer,
+                device,
+                stage=args.stage,
+                max_val_batches=args.max_val_batches,
+                mlc_threshold=val_mlc_threshold,
             )
 
         score = val_mlc_f1 if args.stage == "pretrain_mlc" else (0.5 * val_cider + 0.5 * val_mlc_f1)
@@ -416,7 +459,6 @@ def main():
         log_writer.writerow([epoch, f"{avg_loss:.4f}", f"{val_cider:.4f}", f"{val_mlc_f1:.4f}", f"{score:.4f}", f"{cur_lr:.6f}", f"{epoch_time:.1f}"])
         log_file.flush()
 
-        _save_checkpoint(os.path.join(ckpt_dir, "last.pt"), model, mcfg, epoch, val_cider, val_mlc_f1, score)
         if score > best_score:
             best_score = score
             patience_counter = 0
@@ -425,9 +467,26 @@ def main():
             print(f"  ↑ Kỷ lục mới (score={best_score:.4f}) -> Đã lưu {best_path}")
         else:
             patience_counter += 1
-            if patience_counter >= args.patience:
-                print(f"Dừng sớm (Early Stopping) tại epoch {epoch} sau {args.patience} epochs không cải thiện.")
-                break
+
+        _save_checkpoint(
+            os.path.join(ckpt_dir, "last.pt"),
+            model,
+            mcfg,
+            epoch,
+            val_cider,
+            val_mlc_f1,
+            score,
+            extra={
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
+                "scaler_state_dict": scaler.state_dict(),
+                "best_score": best_score,
+                "patience_counter": patience_counter,
+            },
+        )
+        if args.patience > 0 and patience_counter >= args.patience:
+            print(f"Dừng sớm (Early Stopping) tại epoch {epoch} sau {args.patience} epochs không cải thiện.")
+            break
 
     log_file.close()
     print(f"\nHuấn luyện hoàn tất. Best combined score = {best_score:.4f}")
