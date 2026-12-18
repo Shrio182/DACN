@@ -54,13 +54,13 @@ Cặp ảnh X-quang (Frontal PA/AP + Lateral, 448×448)
 | **R2Gen** (ResNet101) | 0.1711 | 0.0990 | 0.0657 | 0.0477 | 0.2649 | 0.3655 | 0.1023 | 66.43M | 285.7s |
 | **Pure Transformer** (bài báo) | **0.2232** | **0.1345** | **0.0915** | **0.0673** | **0.2762** | **0.4137** | **0.1154** | **25.69M** | **129.8s** |
 
-### 2. Các checkpoint lưu sẵn trong `artifacts/` (đều là `v1` trước khi nâng cấp `--arch paper`):
+### 2. Các checkpoint hiện có trong `artifacts/`:
 - **IU-Xray Archive (`artifacts/archive/best_archive.pt`)**:
-  - Tập Test (293 mẫu): `BLEU-1=0.3110`, `BLEU-2=0.1856`, `BLEU-3=0.1227`, `BLEU-4=0.0831`, `ROUGE-L=0.2998`, `CIDEr=0.3273`, `METEOR=0.1365` (Val CIDEr đỉnh ở epoch 13: `0.4304`).
-- **IU-Xray TimPhoi (`artifacts/timphoi/best_timphoi.pt`)**:
-  - Tập Test (590 mẫu, 14 nhãn CheXpert): `BLEU-1=0.2387`, `BLEU-2=0.1369`, `BLEU-3=0.0826`, `BLEU-4=0.0480`, `ROUGE-L=0.2121`, `CIDEr=0.1084`, `METEOR=0.2445` *(bản TimPhoi 65 MeSH trước đó đạt `CIDEr=0.449`)*.
-- **MIMIC-CXR (`artifacts/mimic/best_mimic.pt`)**:
-  - Train 10 epochs (`~719s/epoch` trên Kaggle GPU), best tại epoch 3 (`Val CIDEr=0.0269`, Test 4.143 mẫu: `ROUGE-L=0.1663`, `METEOR=0.1612`). Bản cũ gặp hạn chế do giữ dấu/chuỗi `report` dạng list chưa tối ưu và chia sai mẫu số $L_{RG}$ (`mask.sum()` thay vì $\sum tw_i$) — **đã được khắc phục triệt để ở phiên bản `--arch paper` hiện tại**.
+  - Tập Test (293 mẫu, 65 nhãn MeSH): `BLEU-1=0.3110`, `BLEU-2=0.1856`, `BLEU-3=0.1227`, `BLEU-4=0.0831`, `ROUGE-L=0.2998`, `CIDEr=0.3273`, `METEOR=0.1365` (Val CIDEr đỉnh ở epoch 13: `0.4304`).
+- **IU-Xray TimPhoi (`artifacts/timphoi/best_timphoi.pt` — `--arch paper`, best epoch 9)**:
+  - Tập Test (523 mẫu, 14 nhãn CheXpert sạch): `BLEU-1=0.2241`, `BLEU-2=0.1283`, `BLEU-3=0.0801`, `BLEU-4=0.0530`, `ROUGE-L=0.1986`, `CIDEr=0.0908` | `MLC Micro-F1=0.3803`, `mAUC=0.5338` (`Cardiomegaly AUC=0.7002`) | `CE Micro-F1=0.2767`.
+- **MIMIC-CXR (`artifacts/mimic/best_mimic.pt` — `--arch paper`, full dataset, best epoch 13)**:
+  - Tập Test (4.114 mẫu, 14 nhãn CheXpert): `BLEU-1=0.1893`, `BLEU-2=0.1023`, `BLEU-3=0.0655`, `BLEU-4=0.0455`, `ROUGE-L=0.1563`, `CIDEr=0.0859` | `MLC Macro-F1=0.3694`, `Micro-F1=0.5529`, `mAUC=0.6976` (`Cardiomegaly AUC=0.8306`, `Support Devices AUC=0.8229`, `Atelectasis AUC=0.8070`) | `CE Macro-F1=0.1724`, `Micro-F1=0.2477` *(tăng gần 3x so với bản cũ `0.0588`)*.
 - **Tham chiếu bài báo gốc IEEE TMI 2022 (IU-Xray)**:
   - `BLEU-1=0.496`, `BLEU-2=0.327`, `BLEU-3=0.238`, `BLEU-4=0.178`, `ROUGE-L=0.381`, `CIDEr=0.445`.
 
@@ -104,8 +104,8 @@ pip install -r requirements.txt
 python -m streamlit run demo.py
 ```
 Giao diện `demo.py` hiển thị song song:
-- **Cột trái**: Tải phim Thẳng (`Frontal`) + tùy chọn phim Nghiêng (`Lateral`) và **Bản đồ nhiệt chú ý (`Attention Heatmap`)** trích từ tầng Encoder cuối kết hợp Decoder Cross-Attention.
-- **Cột phải**: **Khung 1 — Báo cáo gốc của Bác sĩ (`Ground Truth`)** tự động tra cứu từ `data/ground_truth/` đối chiếu trực tiếp với **Khung 2 — Báo cáo do Mô hình AI sinh ra (`FINDINGS` / `IMPRESSION`)**.
+- **Cột trái**: Tải phim Thẳng (`Frontal`) + tùy chọn phim Nghiêng (`Lateral`) và **Bản đồ nhiệt chú ý (`Attention Heatmap`)** giải thích bệnh lý theo **ViT Patch Grad-CAM + Chefer Attention Rollout** từ nhánh MLC (giữ sạch phim không báo đỏ giả trên ca bình thường, hỗ trợ phóng to toàn màn hình).
+- **Cột phải**: **Khung 1 — Báo cáo gốc của Bác sĩ (`Ground Truth`)** tự động tra cứu từ `data/ground_truth/` đối chiếu trực tiếp với **Khung 2 — Báo cáo do Mô hình AI sinh ra (`FINDINGS` / `IMPRESSION`)** kết hợp **N-Best MLC Beam Reranking** và đồng bộ kết luận từ nhánh MLC.
 
 ### 2. Huấn luyện chuẩn bài báo (`--arch paper`) tách riêng 3 bộ dữ liệu trên Kaggle hoặc GPU cục bộ
 

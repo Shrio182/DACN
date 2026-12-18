@@ -207,6 +207,9 @@ class MulticriteriaTransformer(nn.Module):
         visual_guidance: float = 0.8,
         temperature: float = 1.0,
         no_repeat_ngram_size: int = 0,
+        length_penalty: float = 0.35,
+        no_penalty_ids: tuple[int, ...] = (),
+        return_all_beams: bool = False,
     ) -> torch.Tensor:
         device = images.device
         regional_features, cls_global = self.encoder(images)
@@ -217,6 +220,7 @@ class MulticriteriaTransformer(nn.Module):
         )
         max_len = max_len or self.mcfg.max_seq_len
         B = images.size(0)
+        protected_ids = {bos_idx, eos_idx, self.mcfg.pad_idx} | {int(i) for i in no_penalty_ids}
 
         if visual_guidance > 0.0:
             null_images = torch.zeros_like(images)
@@ -238,6 +242,10 @@ class MulticriteriaTransformer(nn.Module):
                 logits_null, _ = self.decoder(ys_seq, null_feat, mlc_probs=null_mlc)
                 next_l_null = logits_null[:, -1, :].clone()
                 diff = next_l - next_l_null
+                # Không để visual_guidance phạt ngược <eos> và dấu câu (tránh kéo dài câu chạm trần max_len)
+                for pid in protected_ids:
+                    if 0 <= pid < diff.size(-1):
+                        diff[:, pid] = 0.0
                 next_l = next_l + visual_guidance * diff
 
             if temperature != 1.0 and temperature > 0:
@@ -258,7 +266,7 @@ class MulticriteriaTransformer(nn.Module):
                     for b in range(B):
                         unique_tokens = torch.unique(ys[b])
                         for token_id in unique_tokens:
-                            if token_id in (bos_idx, eos_idx, self.mcfg.pad_idx):
+                            if int(token_id.item()) in protected_ids:
                                 continue
                             val = next_logits[b, token_id]
                             next_logits[b, token_id] = val / repetition_penalty if val > 0 else val * repetition_penalty
@@ -307,7 +315,7 @@ class MulticriteriaTransformer(nn.Module):
                     if repetition_penalty != 1.0:
                         unique_tokens = torch.unique(seq[0])
                         for token_id in unique_tokens:
-                            if token_id in (bos_idx, eos_idx, self.mcfg.pad_idx):
+                            if int(token_id.item()) in protected_ids:
                                 continue
                             val = l_step[token_id]
                             l_step[token_id] = val / repetition_penalty if val > 0 else val * repetition_penalty
@@ -333,9 +341,14 @@ class MulticriteriaTransformer(nn.Module):
                         is_done = (token.item() == eos_idx)
                         candidates.append((new_seq, new_score, is_done))
 
-                candidates.sort(key=lambda x: x[1] / max(1, x[0].size(1) ** 0.7), reverse=True)
+                candidates.sort(key=lambda x: x[1] / max(1.0, float(x[0].size(1)) ** length_penalty), reverse=True)
                 beams = candidates[:beam_size]
 
+            if return_all_beams and B == 1:
+                return [
+                    (seq, score / max(1.0, float(seq.size(1)) ** length_penalty))
+                    for seq, score, _ in beams
+                ]
             all_best_seqs.append(beams[0][0])
 
         max_out_len = max(s.size(1) for s in all_best_seqs)

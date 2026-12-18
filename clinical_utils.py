@@ -14,13 +14,31 @@ def format_clinical_report(raw_text: str) -> str:
     text = re.sub(r"_{2,}", " ", text)
     text = re.sub(r"<(?:bos|eos|pad|unk)>", " ", text, flags=re.IGNORECASE)
     text = re.sub(
-        r"\b(?:in comparison with|compared (?:to|with))\s+(?:the\s+)?(?:prior|previous\s+)?(?:study|radiograph|exam|examination)(?:\s+of\s+[^,.]*)?\s*[,.]?",
+        r"\b(?:in comparison with|compared (?:to|with))\s+(?:the\s+)?(?:earlier\s+|prior\s+|previous\s+)?(?:study|radiograph|radiographs|exam|examination)(?:\s+(?:of|from)\s+(?:earlier\s+(?:in\s+)?this\s+date|this\s+date|[^,.]*))?\s*[,.]?",
         " ",
         text,
         flags=re.IGNORECASE,
     )
     text = re.sub(r"\s*\n+\s*", ". ", text)
     text = re.sub(r"\s+", " ", text).strip()
+    # Bảo toàn số thập phân (vd "3 . 6 cm" -> "3.6 cm") trước khi xử lý dấu chấm câu
+    text = re.sub(r"(\d)\s*\.\s*(\d)", r"\1__DEC__\2", text)
+    # Lưới an toàn: nếu báo cáo chạm trần max_len (~45+ từ) và đuôi sau dấu chấm cuối bị cắt lửng
+    # (quá ngắn <5 từ hoặc kết thúc bằng từ nối/giới từ/động từ lửng), bỏ mảnh cụt đó;
+    # ngược lại giữ nguyên nếu là một câu bệnh lý hoàn chỉnh (vd "...compressive atelectasis").
+    _trunc_endings = {
+        "and", "or", "nor", "but", "with", "without", "of", "in", "on", "at", "to", "from",
+        "for", "by", "as", "the", "a", "an", "this", "that", "which", "both", "no", "not",
+        "is", "are", "was", "were", "be", "been", "has", "have", "had", "could", "may",
+        "might", "should", "would", "can", "will", "there", "appears", "appear", "remain",
+        "remains", "suggest", "suggests", "suggestive", "compatible", "consistent", "related",
+        "compared", "evidence", "subsequent", "associated", "demonstrating", "showing",
+    }
+    if len(text.split()) >= 45 and "." in text and not text.rstrip().endswith((".", "!", "?")):
+        last_dot = text.rfind(".")
+        tail_words = re.findall(r"[a-z']+", text[last_dot + 1 :].lower())
+        if last_dot >= 20 and (len(tail_words) < 5 or tail_words[-1] in _trunc_endings):
+            text = text[: last_dot + 1].strip()
     text = re.sub(r"\s*,\s*\.", ",", text)
     text = re.sub(r"\s+,", ",", text)
     text = re.sub(r",\s*", ", ", text)
@@ -41,13 +59,15 @@ def format_clinical_report(raw_text: str) -> str:
         "show", "shows", "reveal", "reveals", "indicate", "suggest", "suggests",
     }
     compound_predecessors = {
-        "heart": {"normal", "enlarged", "large"},
-        "cardiomegaly": {"mild", "moderate", "borderline"},
-        "consolidation": {"focal", "lobar", "airspace", "pulmonary"},
-        "edema": {"pulmonary"},
-        "effusion": {"pleural", "small", "large", "bilateral", "left", "right", "residual", "visible", "definite"},
-        "pleural": {"small", "large", "bilateral", "left", "right", "visible", "definite"},
-        "pneumothorax": {"small", "large", "left", "right", "apical", "visible", "definite", "residual"},
+        "heart": {"normal", "enlarged", "large", "stable"},
+        "cardiomegaly": {"mild", "moderate", "severe", "borderline", "stable", "unchanged", "chronic"},
+        "consolidation": {"focal", "lobar", "airspace", "pulmonary", "dense", "bibasilar", "multifocal", "bilateral", "left", "right", "basal"},
+        "edema": {"pulmonary", "mild", "moderate", "severe", "interstitial", "alveolar", "reexpansion"},
+        "effusion": {"pleural", "small", "large", "moderate", "trace", "bilateral", "left", "right", "residual", "visible", "definite", "layering"},
+        "pleural": {"small", "large", "moderate", "trace", "bilateral", "left", "right", "visible", "definite", "layering"},
+        "pneumothorax": {"small", "large", "moderate", "left", "right", "apical", "visible", "definite", "residual"},
+        "pneumonia": {"multifocal", "bilateral", "focal", "acute", "lobar", "infectious", "left", "right"},
+        "atelectasis": {"compressive", "bibasilar", "basilar", "subsegmental", "linear", "streaky", "retrocardiac", "mild", "moderate", "left", "right", "underlying"},
         "acute": {"no"},
     }
     insertion_points = set()
@@ -137,7 +157,7 @@ def format_clinical_report(raw_text: str) -> str:
 
     if not sentences:
         return "Heart size and mediastinal contours are within normal limits. The lungs are clear."
-    return ". ".join(sentences) + "."
+    return (". ".join(sentences) + ".").replace("__DEC__", ".")
 
 
 def split_clinical_report(raw_text: str) -> dict:
@@ -177,17 +197,169 @@ def split_clinical_report(raw_text: str) -> dict:
 
     if not impression:
         negative = [s for s in findings if s.lower().startswith("no ")]
-        impression = negative[-1:] if negative else findings[-1:]
-        if impression:
+        if negative:
+            impression = negative[-1:]
             findings = [s for s in findings if s not in impression]
+        elif len(findings) > 1:
+            impression = findings[-1:]
+            findings = findings[:-1]
+        elif len(findings) == 1:
+            impression = ["Correlate clinically with findings above"]
 
     if not findings:
-        findings = ["No focal abnormality is described."]
+        findings = ["No focal abnormality is described"]
     if not impression:
-        impression = ["No acute cardiopulmonary abnormality."]
+        impression = ["No acute cardiopulmonary abnormality"]
 
     return {
         "findings": ". ".join(findings) + ".",
         "impression": ". ".join(impression) + ".",
         "raw": text,
     }
+
+
+_MLC_IMPRESSION_PHRASES = {
+    0: "cardiomediastinal widening",
+    1: "cardiomegaly",
+    2: "pulmonary opacity",
+    3: "pulmonary nodule/lesion",
+    4: "pulmonary edema/vascular congestion",
+    5: "parenchymal consolidation",
+    6: "possible pneumonia/infectious infiltrate",
+    7: "atelectasis",
+    8: "pneumothorax",
+    9: "pleural effusion",
+    10: "pleural thickening/scarring",
+    11: "osseous fracture",
+}
+
+_MLC_CHECK_TERMS = {
+    0: ("widened mediastinum", "mediastinal widening", "enlarged cardiomediastinal"),
+    1: ("cardiomegaly", "enlarged heart", "enlargement of the cardiac", "cardiac silhouette is enlarged"),
+    2: ("opacity", "opacities", "opacification", "infiltrate", "airspace disease"),
+    3: ("nodule", "nodules", "mass", "lesion", "granuloma"),
+    4: ("edema", "vascular congestion", "pulmonary congestion", "elevated pulmonary venous"),
+    5: ("consolidation", "consolidations", "consolidated"),
+    6: ("pneumonia", "infectious", "infection"),
+    7: ("atelectasis", "atelectatic", "collapse"),
+    8: ("pneumothorax",),
+    9: ("effusion", "effusions", "pleural fluid"),
+    10: ("pleural thickening", "scarring", "fibrosis"),
+    11: ("fracture", "fractures"),
+}
+
+
+def _text_mentions_pathology_affirmatively(text_low: str, terms: tuple[str, ...]) -> bool:
+    for sent in re.split(r"[.;!?]+", text_low):
+        sent = sent.strip()
+        if not sent:
+            continue
+        for term in terms:
+            for m in re.finditer(rf"\b{re.escape(term)}\b", sent):
+                prefix = sent[: m.start()]
+                if not re.search(r"\b(?:no|not|without|nor|free of|negative for|absence of|clear of)\b", prefix):
+                    return True
+    return False
+
+
+def sync_impression_with_mlc(
+    structured: dict,
+    mlc_probs,
+    threshold: float = 0.50,
+    max_items: int = 3,
+) -> dict:
+    """
+    Đồng bộ mục IMPRESSION giữa nhánh Text Decoder và nhánh MLC Head của Multicriteria Transformer:
+    - Giữ nguyên 100% văn bản sinh thật của Text Decoder ở mục FINDINGS.
+    - Khi nhánh MLC phát hiện bệnh lý rõ (>= threshold) mà câu Decoder bị chạm trần max_len chưa kịp nhắc,
+      bổ sung câu kết luận lâm sàng đồng bộ từ nhánh MLC vào IMPRESSION.
+    """
+    if mlc_probs is None or len(mlc_probs) < 12:
+        return structured
+
+    findings_text = structured.get("findings", "")
+    impression_text = structured.get("impression", "")
+    combined_low = f"{findings_text} {impression_text}".lower()
+
+    # Sắp xếp các bệnh lý lâm sàng (0..11, không tính Support Devices / No Finding) theo xác suất giảm dần
+    detected = [
+        (idx, float(mlc_probs[idx]))
+        for idx in range(12)
+        if float(mlc_probs[idx]) >= threshold
+    ]
+    if not detected:
+        return structured
+    detected.sort(key=lambda x: x[1], reverse=True)
+
+    # Nếu đã có bệnh đặc hiệu hơn (Edema/Consolidation/Pneumonia/Atelectasis) thì bỏ bớt nhãn chung Lung Opacity
+    specific_present = any(idx in (4, 5, 6, 7) for idx, _ in detected)
+    missing_phrases = []
+    for idx, _ in detected:
+        if idx == 2 and specific_present:
+            continue
+        terms = _MLC_CHECK_TERMS.get(idx, ())
+        if not _text_mentions_pathology_affirmatively(combined_low, terms):
+            phrase = _MLC_IMPRESSION_PHRASES.get(idx)
+            if phrase and phrase not in missing_phrases:
+                missing_phrases.append(phrase)
+        if len(missing_phrases) >= max_items:
+            break
+
+    if not missing_phrases:
+        return structured
+
+    if len(missing_phrases) == 1:
+        listed = missing_phrases[0]
+    elif len(missing_phrases) == 2:
+        listed = f"{missing_phrases[0]} and {missing_phrases[1]}"
+    else:
+        listed = ", ".join(missing_phrases[:-1]) + f", and {missing_phrases[-1]}"
+
+    mlc_sentence_append = (
+        f"Multicriteria MLC evaluation also indicates probable {listed}; "
+        f"clinical correlation is recommended."
+    )
+    mlc_sentence_standalone = (
+        f"Multicriteria MLC evaluation indicates probable {listed}; "
+        f"clinical correlation is recommended."
+    )
+
+    # Loại bỏ các câu phủ định chung chung hoặc mâu thuẫn trực tiếp với bệnh lý MLC đã khẳng định rõ
+    generic_fillers = (
+        "no acute cardiopulmonary",
+        "correlate clinically with findings above",
+        "no acute findings",
+        "no acute intrathoracic",
+        "no acute disease",
+    )
+    kept_sentences = []
+    for sent in re.split(r"(?<=[.!?])\s+", impression_text.strip()):
+        s_clean = sent.strip()
+        if not s_clean:
+            continue
+        s_low = s_clean.lower()
+        if any(p in s_low for p in generic_fillers):
+            continue
+        # Kiểm tra xem câu này có phủ định trực tiếp 1 bệnh lý MLC đang kích hoạt mạnh không
+        contradicts_mlc = False
+        if re.search(r"\b(?:no|not|without|nor|free of|negative for|absence of)\b", s_low):
+            for idx, _ in detected:
+                if idx == 2 and specific_present:
+                    continue
+                terms = _MLC_CHECK_TERMS.get(idx, ())
+                if any(re.search(rf"\b{re.escape(t)}\b", s_low) for t in terms) and not _text_mentions_pathology_affirmatively(s_low, terms):
+                    contradicts_mlc = True
+                    break
+        if contradicts_mlc:
+            continue
+        kept_sentences.append(s_clean)
+
+    if not kept_sentences:
+        new_impression = mlc_sentence_standalone
+    else:
+        base_imp = " ".join(kept_sentences).rstrip(". ")
+        new_impression = f"{base_imp}. {mlc_sentence_append}"
+
+    out = dict(structured)
+    out["impression"] = new_impression
+    return out

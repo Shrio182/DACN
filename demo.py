@@ -20,7 +20,11 @@ import torch
 from PIL import Image, ImageFilter
 from torchvision import transforms
 
-from clinical_utils import format_clinical_report, split_clinical_report
+from clinical_utils import (
+    format_clinical_report,
+    split_clinical_report,
+    sync_impression_with_mlc,
+)
 from config import ModelConfig, TrainConfig
 from model.full_model import MulticriteriaTransformer
 
@@ -77,17 +81,17 @@ _MESH_TO_CORE_MAP = {
 _PATHOLOGY_KEYWORDS = {
     0: ["widened mediastinum", "mediastinal widening", "enlarged mediastinum", "tortuous aorta", "unfolded aorta"],
     1: ["cardiomegaly", "enlarged heart", "heart is enlarged", "enlarged cardiac", "borderline heart"],
-    2: ["opacity", "opacities", "airspace disease", "infiltrate", "infiltrates", "emphysema", "hyperexpansion", "hyperinflation", "chronic obstructive", "copd"],
+    2: ["opacity", "opacities", "opacification", "airspace disease", "infiltrate", "infiltrates", "emphysema", "hyperexpansion", "hyperinflation", "chronic obstructive", "copd"],
     3: ["nodule", "nodules", "granuloma", "mass", "masses", "lesion", "lesions"],
     4: ["edema", "congestion", "pulmonary edema", "vascular congestion"],
     5: ["consolidation", "consolidated"],
     6: ["pneumonia", "infectious process"],
     7: ["atelectasis", "atelectatic", "collapse"],
     8: ["pneumothorax"],
-    9: ["effusion", "pleural effusion", "pleural fluid"],
+    9: ["effusion", "pleural effusion", "pleural fluid", "drainage"],
     10: ["pleural thickening", "apical thickening", "fibrosis", "fibrotic", "scarring"],
     11: ["fracture", "fractures", "broken rib"],
-    12: ["clips", "wires", "sternotomy", "catheter", "tubes", "pacemaker", "hardware", "surgical"],
+    12: ["clips", "wires", "wire", "sternotomy", "catheter", "tube", "tubes", "endotracheal", "et tube", "picc", "nasogastric", "drain", "pacemaker", "valve", "stent", "hardware", "surgical"],
     13: [],
 }
 
@@ -437,21 +441,21 @@ MODEL_REGISTRY = {
         "pt": find_artifact_file("artifacts/archive/best_archive.pt", "best_archive.pt"),
         "vocab": find_artifact_file("artifacts/archive/vocab_archive.json", "vocab_archive.json"),
         "num_classes": 65,
-        "weight": 0.40,
+        "weight": 0.32,
     },
     "timphoi": {
         "label": "IU-Xray TimPhoi",
         "pt": find_artifact_file("artifacts/timphoi/best_timphoi.pt", "best_timphoi.pt"),
         "vocab": find_artifact_file("artifacts/timphoi/vocab_timphoi.json", "vocab_timphoi.json"),
         "num_classes": 14,
-        "weight": 0.35,
+        "weight": 0.28,
     },
     "mimic": {
         "label": "MIMIC-CXR",
         "pt": find_artifact_file("artifacts/mimic/best_mimic.pt", "best_mimic.pt"),
         "vocab": find_artifact_file("artifacts/mimic/vocab_mimic.json", "vocab_mimic.json"),
         "num_classes": 14,
-        "weight": 0.25,
+        "weight": 0.40,
     },
 }
 
@@ -582,12 +586,31 @@ def load_all_models():
 
 
 # ─── INFERENCE & CANDIDATE SELECTION ────────────────────────────────────────────
-def run_model_inference(entry: dict, frontal_tensor: torch.Tensor, lateral_tensor: torch.Tensor | None):
+def _decode_token_ids(ids: list[int], bos: int, eos: int, pad: int, id2word: dict[int, str]) -> str:
+    words = []
+    for idx in ids:
+        if idx == eos:
+            break
+        if idx in (bos, pad):
+            continue
+        word = id2word.get(idx, "")
+        if word and word not in ("<bos>", "<eos>", "<pad>", "<unk>"):
+            words.append(word)
+    return " ".join(words).strip()
+
+
+def run_model_inference(
+    entry: dict,
+    frontal_tensor: torch.Tensor,
+    lateral_tensor: torch.Tensor | None,
+    key: str = "",
+):
     model = entry["model"]
     device = entry["device"]
     bos = entry["bos"]
     eos = entry["eos"]
     pad = entry["pad"]
+    tok = entry["tok"]
     id2word = entry["id2word"]
 
     frontal = frontal_tensor.to(device)
@@ -597,31 +620,57 @@ def run_model_inference(entry: dict, frontal_tensor: torch.Tensor, lateral_tenso
     else:
         images = torch.stack([frontal.squeeze(0), frontal.squeeze(0)], dim=0).unsqueeze(0)
 
-    beam_size = 1 if (device.type == "cpu" and entry.get("patch_size", 32) <= 16) else 3
+    no_penalty_ids = tuple(tok[p] for p in (".", ",") if p in tok)
+
     with torch.no_grad():
-        out_ids = model.generate(
+        probs = model.predict_mlc(images)
+        probs_np = probs[0].cpu().numpy()
+        cal_probs14 = _extract_calibrated_probs14(key, probs_np, entry)
+        abn_peak = float(cal_probs14[:12].max()) if len(cal_probs14) >= 12 else 0.0
+
+        # Beam Search thuần bài báo (vg=0.0, không bị nhiễu CFG) + N-Best MLC Beam Reranking:
+        # mở rộng beam_size=5 cho các ca có dấu hiệu bệnh rõ để chọn nhánh khớp bệnh lý MLC nhất.
+        if device.type == "cpu" and entry.get("patch_size", 32) <= 16:
+            beam_size = 1
+        else:
+            beam_size = 5 if (key == "mimic" and abn_peak >= 0.40) else 3
+
+        gen_out = model.generate(
             images,
             bos_idx=bos,
             eos_idx=eos,
             max_len=60,
             beam_size=beam_size,
-            repetition_penalty=1.20,
-            visual_guidance=0.8,
+            repetition_penalty=1.08,
+            visual_guidance=0.0,
             no_repeat_ngram_size=3,
+            length_penalty=0.60,
+            no_penalty_ids=no_penalty_ids,
+            return_all_beams=(beam_size > 1),
         )
-        ids = out_ids[0].tolist()
-        words = []
-        for idx in ids:
-            if idx == eos:
-                break
-            if idx in (bos, pad):
-                continue
-            word = id2word.get(idx, "")
-            if word and word not in ("<bos>", "<eos>", "<pad>", "<unk>"):
-                words.append(word)
-        report_en = " ".join(words).strip()
-        probs = model.predict_mlc(images)
-        probs_np = probs[0].cpu().numpy()
+
+        if isinstance(gen_out, list) and gen_out:
+            active_cls = [c for c in range(12) if cal_probs14[c] >= 0.40]
+            best_score = -1e9
+            out_ids, report_en = gen_out[0][0], ""
+            for seq, norm_sc in gen_out:
+                ids = seq[0].tolist()
+                cand_txt = _decode_token_ids(ids, bos, eos, pad, id2word)
+                cand_clean_low = format_clinical_report(cand_txt).lower()
+                align_bonus = sum(
+                    2.2 * float(cal_probs14[c])
+                    for c in active_cls
+                    if _has_affirmative_keyword(cand_clean_low, _PATHOLOGY_KEYWORDS.get(c, []))
+                )
+                eos_bonus = 0.35 if (ids and ids[-1] == eos) else 0.0
+                total_sc = float(norm_sc) + align_bonus + eos_bonus
+                if total_sc > best_score:
+                    best_score = total_sc
+                    out_ids = seq
+                    report_en = cand_txt
+        else:
+            out_ids = gen_out
+            report_en = _decode_token_ids(out_ids[0].tolist(), bos, eos, pad, id2word)
 
     return report_en, probs_np, out_ids
 
@@ -634,17 +683,33 @@ def _map_archive_to_core(probs_65: np.ndarray) -> np.ndarray:
     return out
 
 
+_MIMIC_PRIOR_LOGIT_SHIFT = {
+    8: -3.70,  # Pneumothorax: hiệu chỉnh prior shift (0.3755 -> 0.0146) giảm dương giả
+    9: -1.97,  # Pleural Effusion: hiệu chỉnh prior shift (0.5664 -> 0.1541) giảm dương giả
+}
+
+
+def _extract_calibrated_probs14(key: str, probs_np: np.ndarray, entry: dict) -> np.ndarray:
+    """Chuyển xác suất MLC về không gian 14 lớp CheXpert và hiệu chỉnh prior shift cho MIMIC."""
+    if entry["num_classes"] == 65:
+        return _map_archive_to_core(probs_np)
+    probs14 = probs_np[:14].astype(np.float32).copy()
+    if key == "mimic":
+        for idx, shift in _MIMIC_PRIOR_LOGIT_SHIFT.items():
+            if idx < len(probs14):
+                p = float(np.clip(probs14[idx], 1e-6, 1.0 - 1e-6))
+                logit = float(np.log(p / (1.0 - p))) + shift
+                probs14[idx] = float(1.0 / (1.0 + np.exp(-logit)))
+    return probs14
+
+
 def _compute_mlc_consensus(results: dict, all_entries: dict) -> np.ndarray:
     """Combine MLC probabilities across models using max-aware consensus so strong detections are preserved."""
     total_weight, weighted_sum = 0.0, np.zeros(14, dtype=np.float32)
     max_probs = np.zeros(14, dtype=np.float32)
     for key, (_, probs_np, _) in results.items():
         w = all_entries[key]["weight"]
-        probs14 = (
-            _map_archive_to_core(probs_np)
-            if all_entries[key]["num_classes"] == 65
-            else probs_np[:14].astype(np.float32)
-        )
+        probs14 = _extract_calibrated_probs14(key, probs_np, all_entries[key])
         weighted_sum += w * probs14
         max_probs = np.maximum(max_probs, probs14)
         total_weight += w
@@ -694,11 +759,7 @@ def _compute_mlc_peak(results: dict, all_entries: dict) -> np.ndarray:
     """Compute per-pathology peak probability across loaded models."""
     max_probs = np.zeros(14, dtype=np.float32)
     for key, (_, probs_np, _) in results.items():
-        probs14 = (
-            _map_archive_to_core(probs_np)
-            if all_entries[key]["num_classes"] == 65
-            else probs_np[:14].astype(np.float32)
-        )
+        probs14 = _extract_calibrated_probs14(key, probs_np, all_entries[key])
         max_probs = np.maximum(max_probs, probs14)
     return max_probs
 
@@ -725,26 +786,24 @@ def _score_report_candidate(
     if any(p in raw_low or p in clean_low for p in _GENERIC_BOILERPLATE_PHRASES) and not has_affirmative_disease:
         keyword_bonus -= 2.4
 
-    # 2. Check MLC alignment & penalize purely negative templates when MLC detects strong pathology
+    # 2. Check MLC alignment across all 13 pathologies & penalize purely negative templates when MLC detects pathology
     mlc_ref = mlc_probs
     if mlc_peak is not None:
         mlc_ref = np.maximum(mlc_probs[:14], mlc_peak[:14]) if mlc_probs is not None else mlc_peak
 
-    if mlc_probs is not None:
-        for idx in range(min(14, len(mlc_probs))):
-            if mlc_probs[idx] >= 0.35 and _has_affirmative_keyword(clean_low, _PATHOLOGY_KEYWORDS.get(idx, [])):
-                keyword_bonus += 1.5
+    if mlc_ref is not None:
+        matched_bonus = 0.0
+        for idx in range(min(13, len(mlc_ref))):
+            if mlc_ref[idx] >= 0.35 and _has_affirmative_keyword(clean_low, _PATHOLOGY_KEYWORDS.get(idx, [])):
+                matched_bonus += 2.0
+        keyword_bonus += min(matched_bonus, 6.0)
 
     high_mlc_triggered = False
-    if mlc_ref is not None and len(mlc_ref) >= 10:
-        # Index 9 = Effusion (>=0.50), Index 1 = Cardiomegaly (>=0.35), Index 3 = Lung Lesion (>=0.45)
-        high_mlc_triggered = bool(
-            mlc_ref[9] >= 0.50 or mlc_ref[1] >= 0.35 or mlc_ref[3] >= 0.45
-        )
+    if mlc_ref is not None and len(mlc_ref) >= 13:
+        high_mlc_triggered = bool(float(np.max(mlc_ref[:13])) >= 0.45)
     if high_mlc_triggered and not has_affirmative_disease:
         neg_hits = sum(1 for phrase in _FULL_NEGATION_PHRASES if phrase in clean_low)
-        if neg_hits > 0:
-            keyword_bonus -= 2.2
+        keyword_bonus -= (3.5 if neg_hits > 0 else 2.2)
 
     xxxx_penalty = -1.2 if "xxxx" in raw_low else 0.0
     return (lexical_diversity * 3.0) + length_bonus + keyword_bonus + model_weight + xxxx_penalty
@@ -870,6 +929,159 @@ def _extract_decoder_cross_attention(
     return token_avg.reshape(1, 1, gh, gw)
 
 
+def _smooth_grid_2d(grid_np: np.ndarray) -> np.ndarray:
+    """Gentle 3x3 Gaussian smoothing on the 2D patch grid for continuous anatomical regions."""
+    t = torch.tensor(grid_np, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+    k = torch.tensor(
+        [[1.0, 2.0, 1.0], [2.0, 4.0, 2.0], [1.0, 2.0, 1.0]], dtype=torch.float32
+    ).view(1, 1, 3, 3) / 16.0
+    out = torch.nn.functional.conv2d(torch.nn.functional.pad(t, (1, 1, 1, 1), mode="replicate"), k)
+    return out[0, 0].numpy()
+
+
+def _norm_grid_01(grid_np: np.ndarray, border_scale: float = 0.10) -> np.ndarray:
+    """Suppress outer 1-cell border attention sinks and normalize to [0, 1]."""
+    g = grid_np.astype(np.float32).copy()
+    if g.shape[0] >= 3 and g.shape[1] >= 3:
+        g[0, :] *= border_scale
+        g[-1, :] *= border_scale
+        g[:, 0] *= border_scale
+        g[:, -1] *= border_scale
+    mn, mx = float(g.min()), float(g.max())
+    if mx - mn < 1e-8:
+        return np.zeros_like(g)
+    return (g - mn) / (mx - mn)
+
+
+def _compute_mlc_grad_vit_attribution(
+    model,
+    device,
+    frontal_tensor: torch.Tensor,
+    lateral_tensor: torch.Tensor | None,
+    target_indices: list[int],
+) -> np.ndarray | None:
+    """
+    Disease-grounded ViT Explainability (Patch Grad-CAM + Chefer et al. CVPR 2021
+    Gradient-Weighted Attention Rollout + Input-Patch Saliency) computed strictly
+    from the trained MulticriteriaTransformer's own MLC logits and ViT weights.
+    Eliminates sub-diaphragmatic / border attention sinks present in raw [CLS] attention.
+    """
+    enc = getattr(model, "encoder", None)
+    mlc_head = getattr(model, "mlc_head", None)
+    if (
+        enc is None
+        or mlc_head is None
+        or getattr(enc, "pretrained_adapter", None) is not None
+        or not hasattr(enc, "layers")
+        or not target_indices
+    ):
+        return None
+
+    was_training = model.training
+    model.eval()
+    try:
+        with torch.enable_grad():
+            f = frontal_tensor.to(device).clone().detach().requires_grad_(True)
+            l = (
+                lateral_tensor.to(device).clone().detach()
+                if lateral_tensor is not None
+                else f.detach()
+            )
+            gh, gw = enc.grid_size
+            B = f.size(0)
+            patches = enc.patch_embed(f)
+            patches.retain_grad()
+            cls_tok = enc.cls_token.expand(B, -1, -1)
+            x = torch.cat([cls_tok, patches], dim=1) + enc.pos_embed
+
+            def _mha_with_grad(mha, x_in):
+                B_, T_, D_ = x_in.shape
+                H_ = mha.num_heads
+                hd = D_ // H_
+                qkv = torch.nn.functional.linear(x_in, mha.in_proj_weight, mha.in_proj_bias)
+                q, k, v = qkv.chunk(3, dim=-1)
+                q = q.view(B_, T_, H_, hd).transpose(1, 2)
+                k = k.view(B_, T_, H_, hd).transpose(1, 2)
+                v = v.view(B_, T_, H_, hd).transpose(1, 2)
+                attn_w = torch.softmax(torch.matmul(q, k.transpose(-2, -1)) / (hd ** 0.5), dim=-1)
+                attn_w.retain_grad()
+                out = torch.matmul(attn_w, v).transpose(1, 2).contiguous().view(B_, T_, D_)
+                return mha.out_proj(out), attn_w
+
+            attn_list = []
+            for layer in enc.layers:
+                if getattr(layer, "pre_ln", False):
+                    attn_out, attn_w = _mha_with_grad(layer.attn, layer.norm1(x))
+                    attn_list.append(attn_w)
+                    x = x + attn_out
+                    x = x + layer.ffn(layer.norm2(x))
+                else:
+                    attn_out, attn_w = _mha_with_grad(layer.attn, x)
+                    attn_list.append(attn_w)
+                    x = layer.norm1(x + attn_out)
+                    x = layer.norm2(x + layer.ffn(x))
+
+            x_norm = enc.norm(x)
+            reg_f, cls_f = x_norm[:, 1:], x_norm[:, 0]
+            with torch.no_grad():
+                reg_l, cls_l = enc.encode_single(l)
+            if getattr(enc, "view_embed", None) is not None:
+                reg_f = reg_f + enc.view_embed[:, 0]
+                cls_f = cls_f + enc.view_embed[:, 0].squeeze(1)
+                reg_l = reg_l + enc.view_embed[:, 1]
+                cls_l = cls_l + enc.view_embed[:, 1].squeeze(1)
+
+            regional = torch.cat([reg_f, reg_l], dim=1)
+            cls_global = 0.5 * (cls_f + cls_l)
+            logits = mlc_head(cls_global, regional)[0]
+            valid_targets = [i for i in target_indices if 0 <= i < logits.numel()]
+            if not valid_targets:
+                return None
+
+            probs = torch.sigmoid(logits).detach()
+            score = sum(logits[i] * probs[i].clamp_min(0.20) for i in valid_targets)
+            model.zero_grad(set_to_none=True)
+            score.backward()
+
+            # 1) Patch Grad-CAM (pre-mixing patch embeddings -> sharp anatomical locality)
+            cam_pos = (
+                torch.relu((patches.grad[0].detach() * patches[0].detach()).sum(dim=-1))
+                .reshape(gh, gw)
+                .cpu()
+                .numpy()
+            )
+            # 2) Chefer et al. (CVPR 2021) Gradient-Weighted Attention Rollout
+            num_tokens = gh * gw + 1
+            R = torch.eye(num_tokens, device=device)
+            for attn_w in attn_list:
+                if attn_w.grad is None:
+                    continue
+                cam_h = torch.relu(attn_w.grad[0].detach() * attn_w[0].detach()).mean(dim=0)
+                R = R + torch.matmul(cam_h, R)
+            chefer = R[0, 1:].reshape(gh, gw).cpu().numpy()
+
+            # 3) Input-Patch Gradient Saliency
+            p_size = max(1, f.size(-1) // gw)
+            ig = (f.grad[0].detach() * f[0].detach()).abs().mean(dim=0)
+            ig_grid = (
+                torch.nn.functional.avg_pool2d(
+                    ig.unsqueeze(0).unsqueeze(0), kernel_size=p_size, stride=p_size
+                )[0, 0]
+                .cpu()
+                .numpy()
+            )
+            model.zero_grad(set_to_none=True)
+
+        g_cam = _norm_grid_01(_smooth_grid_2d(_norm_grid_01(cam_pos)))
+        g_chf = _norm_grid_01(_smooth_grid_2d(_norm_grid_01(chefer)))
+        g_ig = _norm_grid_01(_smooth_grid_2d(_norm_grid_01(ig_grid)))
+        fused = 0.45 * g_cam + 0.35 * g_chf + 0.20 * g_ig
+        return _norm_grid_01(_smooth_grid_2d(_norm_grid_01(fused)))
+    finally:
+        if was_training:
+            model.train()
+
+
 def create_attention_overlay(
     pil_image: Image.Image,
     model,
@@ -879,62 +1091,95 @@ def create_attention_overlay(
     token_ids: torch.Tensor | None = None,
     special_ids: tuple[int, ...] = (),
     id2word: dict[int, str] | None = None,
+    mlc_probs: np.ndarray | None = None,
+    attr_model=None,
 ) -> Image.Image:
     """
     Generate natural disease-grounded thermal attention overlay over the Frontal radiograph:
-    - Combines Disease-Query Spatial Attention (v2), Pathology-Weighted Decoder Cross-Attention, and ViT [CLS] attention
-    - Suppresses ViT outer border attention sinks (1-cell perimeter)
-    - Scales thermal opacity by disease detection confidence so normal cases don't show harsh false-positive hotspots
+    - For normal radiographs (no pathology >= 0.40), returns a clean unstained X-ray without false red hotspots.
+    - For abnormal radiographs, computes MLC Gradient-Weighted ViT Attribution
+      (Patch Grad-CAM + Chefer Attention Rollout + Input-Patch Saliency) on the trained ViT encoder,
+      falling back safely to Disease-Query / Decoder Cross-Attention when needed.
     """
-    frontal = frontal_tensor.to(device)
-    if lateral_tensor is not None:
-        lateral = lateral_tensor.to(device)
-        images = torch.stack([frontal.squeeze(0), lateral.squeeze(0)], dim=0).unsqueeze(0)
-    else:
-        images = torch.stack([frontal.squeeze(0), frontal.squeeze(0)], dim=0).unsqueeze(0)
+    target_indices: list[int] = []
+    max_abn_prob: float | None = None
+    if mlc_probs is not None and len(mlc_probs) >= 12:
+        max_abn_prob = float(np.max(mlc_probs[:12]))
+        target_indices = [i for i in range(12) if float(mlc_probs[i]) >= 0.40]
+        # Clean X-ray when no thoracic pathology crosses detection threshold
+        if not target_indices:
+            return pil_image.copy()
 
-    cross_grid = _extract_decoder_cross_attention(
-        model, images, token_ids, special_ids=special_ids, id2word=id2word
-    )
-    disease_grid = None
-    disease_strength = 1.0
-    if hasattr(model, "get_disease_attention"):
-        is_asl = getattr(model, "loss_mlc_type", "bce") == "asl"
-        attn_threshold = 0.60 if is_asl else 0.35
-        disease_grid, probs = model.get_disease_attention(images, threshold=attn_threshold)
-        if probs.size(-1) == 65:
-            probs_14 = _map_archive_to_core(probs[0].detach().cpu().numpy())
-            max_abn = float(probs_14[:12].max())
-            disease_strength = float(np.clip(0.35 + 0.65 * (max_abn / 0.65), 0.38, 1.0))
-        elif probs.numel() >= 13:
-            max_abn = float(probs[0, :12].max().item())
-            if is_asl:
-                disease_strength = float(np.clip(0.38 + 0.62 * ((max_abn - 0.55) / 0.20), 0.38, 1.0))
-            else:
+    # Primary path: Disease-Grounded ViT Grad-CAM + Chefer Rollout (accurate cardiac/lung localization)
+    grad_grid = None
+    if target_indices:
+        use_model = attr_model if attr_model is not None else model
+        try:
+            grad_grid = _compute_mlc_grad_vit_attribution(
+                use_model, device, frontal_tensor, lateral_tensor, target_indices
+            )
+        except Exception:
+            grad_grid = None
+
+    if grad_grid is not None:
+        t = torch.tensor(grad_grid, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+        attention_448 = (
+            torch.nn.functional.interpolate(t, size=(448, 448), mode="bilinear", align_corners=False)[0, 0]
+            .numpy()
+        )
+        disease_strength = float(np.clip(((max_abn_prob or 0.65) - 0.35) / 0.35, 0.38, 1.0))
+        p_low_pct = 30.0
+    else:
+        frontal = frontal_tensor.to(device)
+        if lateral_tensor is not None:
+            lateral = lateral_tensor.to(device)
+            images = torch.stack([frontal.squeeze(0), lateral.squeeze(0)], dim=0).unsqueeze(0)
+        else:
+            images = torch.stack([frontal.squeeze(0), frontal.squeeze(0)], dim=0).unsqueeze(0)
+
+        cross_grid = _extract_decoder_cross_attention(
+            model, images, token_ids, special_ids=special_ids, id2word=id2word
+        )
+        disease_grid = None
+        disease_strength = 1.0
+        if hasattr(model, "get_disease_attention"):
+            is_asl = getattr(model, "loss_mlc_type", "bce") == "asl"
+            attn_threshold = 0.60 if is_asl else 0.35
+            disease_grid, probs = model.get_disease_attention(images, threshold=attn_threshold)
+            if probs.size(-1) == 65:
+                probs_14 = _map_archive_to_core(probs[0].detach().cpu().numpy())
+                max_abn = float(probs_14[:12].max())
                 disease_strength = float(np.clip(0.35 + 0.65 * (max_abn / 0.65), 0.38, 1.0))
+            elif probs.numel() >= 13:
+                max_abn = float(probs[0, :12].max().item())
+                if is_asl:
+                    disease_strength = float(np.clip(0.38 + 0.62 * ((max_abn - 0.55) / 0.20), 0.38, 1.0))
+                else:
+                    disease_strength = float(np.clip(0.35 + 0.65 * (max_abn / 0.65), 0.38, 1.0))
 
-    if disease_grid is not None:
-        heatmaps = model.encoder.get_attention_heatmap(
-            images, img_size=448, cross_attention=cross_grid, disease_attention=disease_grid
-        )
-    else:
-        heatmaps = model.encoder.get_attention_heatmap(
-            images, img_size=448, cross_attention=cross_grid
-        )
-    attention_448 = heatmaps[0, 0].detach().float().cpu().numpy()
+        if disease_grid is not None:
+            heatmaps = model.encoder.get_attention_heatmap(
+                images, img_size=448, cross_attention=cross_grid, disease_attention=disease_grid
+            )
+        else:
+            heatmaps = model.encoder.get_attention_heatmap(
+                images, img_size=448, cross_attention=cross_grid
+            )
+        attention_448 = heatmaps[0, 0].detach().float().cpu().numpy()
+        p_low_pct = 12.0
 
     if not np.isfinite(attention_448).all():
         raise ValueError("Encoder attention contains non-finite values.")
 
     # Smooth percentile stretch without hard binary thresholding (avoids harsh red rings/patches)
-    p_low = float(np.percentile(attention_448, 12))
+    p_low = float(np.percentile(attention_448, p_low_pct))
     p_high = float(np.percentile(attention_448, 99.5))
     norm = np.clip((attention_448 - p_low) / (p_high - p_low + 1e-8), 0.0, 1.0)
 
     # Gentle Gaussian blur on the 448x448 map for natural, continuous clinical contours
     norm_u8 = (norm * 255.0).astype(np.uint8)
     norm_blurred = np.asarray(
-        Image.fromarray(norm_u8, mode="L").filter(ImageFilter.GaussianBlur(radius=8)),
+        Image.fromarray(norm_u8, mode="L").filter(ImageFilter.GaussianBlur(radius=9)),
         dtype=np.float32,
     ) / 255.0
     norm = np.clip((norm_blurred - norm_blurred.min()) / (norm_blurred.max() - norm_blurred.min() + 1e-8), 0.0, 1.0)
@@ -946,7 +1191,7 @@ def create_attention_overlay(
     b_chan = np.clip(90.0 * np.power(1.0 - intensity, 2.0), 0.0, 255.0)
 
     # Moderate smooth alpha scaled by pathology confidence
-    alpha_chan = (0.48 * disease_strength) * np.power(intensity, 1.15)
+    alpha_chan = (0.52 * disease_strength) * np.power(intensity, 1.15)
 
     rgba_map = np.stack(
         [
@@ -1285,10 +1530,26 @@ def _load_gt_index():
     return exact_index, prefix_index
 
 
+_DEMO_FILENAME_ALIASES = {
+    "01_m03_benh_frontal": "1b03459e-2146cf92-7b096ed4-ea6fb8c0-97352f94",
+    "01_m03_benh_lateral": "72943b07-5e2de7c0-c8b67f8c-a0f13801-a2f80954",
+    "02_m05_timto_frontal": "bd0adfe1-9788a074-a1cfc039-fd9cef0a-f4eb4b48",
+    "02_m05_timto_lateral": "0fe00fa3-34f8c68d-a4ab3d86-2ee4554e-891073b2",
+    "03_m08_phuphoi_frontal": "652632ec-b5f0af89-978f5602-5746120b-11b27061",
+    "03_m08_phuphoi_lateral": "efd58ddd-8b932041-425fc3db-f034e6a7-f1188e28",
+    "04_m09_xepphoi_frontal": "0d98bf81-0d9d0194-c79190e0-966ade87-14f2572b",
+    "04_m09_xepphoi_lateral": "c264a902-99fd5fd6-d31f5b8e-20fb52f2-8e1ec08f",
+    "06_binhthuong_01_frontal": "timphoi_test_01_frontal",
+    "06_binhthuong_01_lateral": "timphoi_test_01_lateral",
+    "07_binhthuong_15_frontal": "timphoi_test_15_frontal",
+    "07_binhthuong_15_lateral": "timphoi_test_15_lateral",
+}
+
+
 def lookup_ground_truth(uploaded_filename: str) -> dict | None:
     """
     Look up an uploaded X-ray filename or UID across mimic, iu_archive, and iu_timphoi.
-    Supports original filenames, .dcm.png double extensions, and UID-prefixed filenames.
+    Supports original filenames, .dcm.png double extensions, clean demo aliases, and UID-prefixed filenames.
     """
     if not uploaded_filename:
         return None
@@ -1301,12 +1562,27 @@ def lookup_ground_truth(uploaded_filename: str) -> dict | None:
     stem = fname.stem.lower().replace(" ", "_")
     no_dcm_stem = re.sub(r"\.(?:dcm\.)?(?:png|jpe?g|bmp|tiff?)$", "", low_name)
 
+    # Support clean renamed demo files and "<prefix>__<original_name>" convention
+    alias_target = _DEMO_FILENAME_ALIASES.get(no_dcm_stem) or _DEMO_FILENAME_ALIASES.get(stem)
+    if alias_target:
+        if alias_target in exact_index:
+            return exact_index[alias_target]
+        if alias_target in prefix_index:
+            return prefix_index[alias_target]
+    if "__" in no_dcm_stem:
+        orig_tail = no_dcm_stem.split("__", 1)[1]
+        if orig_tail in exact_index:
+            return exact_index[orig_tail]
+        if orig_tail in prefix_index:
+            return prefix_index[orig_tail]
+
     for key in (low_name, stem, no_dcm_stem):
         if key in exact_index:
             return exact_index[key]
 
     token_patterns = [
         r"([0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8})",
+        r"(timphoi_test_\d+_(?:frontal|lateral))",
         r"(cxr\d+_im-\d+)",
         r"(\d+_im-\d+-\d+)",
         r"(\d+_im-\d+)",
@@ -1435,9 +1711,15 @@ def main():
                     st.image(pil_lateral, caption=lateral_file.name, use_container_width=True)
             with hm_col:
                 st.markdown('<div class="sub-label">🔥 Bản đồ nhiệt (Attention Heatmap)</div>', unsafe_allow_html=True)
+                hm_has_tags = bool(dx.get("detected_tags"))
+                hm_caption = (
+                    "Thang màu nhiệt (ViT Grad-CAM + Chefer Rollout): Đỏ/Cam = vùng nghi tổn thương cao · Vàng nhạt = trung bình · Trong suốt = nền"
+                    if hm_has_tags
+                    else "Phim bình thường (không có tổn thương vượt ngưỡng — không hiển thị vùng cảnh báo đỏ)"
+                )
                 st.image(
                     heatmap_image,
-                    caption="Thang màu nhiệt: Đỏ/Cam = mức chú ý cao · Vàng nhạt = trung bình · Trong suốt = nền",
+                    caption=hm_caption,
                     use_container_width=True,
                 )
                 if st.button(
@@ -1556,7 +1838,7 @@ def main():
                             continue
                         try:
                             report_en, probs_np, out_ids = run_model_inference(
-                                entry, frontal_tensor, lateral_tensor
+                                entry, frontal_tensor, lateral_tensor, key=key
                             )
                             results[key] = (report_en, probs_np, out_ids)
                         except Exception as ex:
@@ -1569,9 +1851,16 @@ def main():
                         best_key, best_raw_report = select_best_report(results, all_entries, mlc_probs)
                         clean_en = format_clinical_report(best_raw_report)
                         structured_en = split_clinical_report(clean_en)
+                        structured_en = sync_impression_with_mlc(structured_en, mlc_probs, threshold=0.50)
 
                         heatmap_image = None
                         hm_entry = all_entries.get(best_key)
+                        mimic_attr_entry = all_entries.get("mimic")
+                        attr_model = (
+                            mimic_attr_entry["model"]
+                            if (mimic_attr_entry and "model" in mimic_attr_entry)
+                            else (hm_entry["model"] if hm_entry and "model" in hm_entry else None)
+                        )
                         best_out_ids = results[best_key][2]
                         if hm_entry and "model" in hm_entry:
                             try:
@@ -1584,6 +1873,8 @@ def main():
                                     token_ids=best_out_ids,
                                     special_ids=(hm_entry["bos"], hm_entry["eos"], hm_entry["pad"]),
                                     id2word=hm_entry.get("id2word"),
+                                    mlc_probs=mlc_probs,
+                                    attr_model=attr_model,
                                 )
                             except Exception as ex:
                                 st.warning(f"⚠️ Lỗi sinh Attention Heatmap: {ex}")
@@ -1593,7 +1884,7 @@ def main():
                             (all_entries.get(k) or {}).get("loss_mlc_type") == "asl"
                             for k in results
                         )
-                        tag_threshold = 0.60 if is_asl_active else 0.35
+                        tag_threshold = 0.60 if is_asl_active else 0.40
                         detected_tags = [
                             (CANONICAL_CHEXPERT_14[i], float(mlc_probs[i]))
                             for i in range(min(13, len(mlc_probs)))

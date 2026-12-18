@@ -3,121 +3,121 @@
   "split": "test",
   "samples": 4114,
   "nlg": {
-    "BLEU-1": 0.2741,
-    "BLEU-2": 0.1666,
-    "BLEU-3": 0.1138,
-    "BLEU-4": 0.0844,
-    "ROUGE-L": 0.2398,
-    "CIDEr": 0.238
+    "BLEU-1": 0.1893,
+    "BLEU-2": 0.1023,
+    "BLEU-3": 0.0655,
+    "BLEU-4": 0.0455,
+    "ROUGE-L": 0.1563,
+    "CIDEr": 0.0859
   },
   "mlc_head": {
-    "macro_f1": 0.3614,
-    "micro_f1": 0.5318,
-    "macro_auc": 0.6982,
+    "macro_f1": 0.3694,
+    "micro_f1": 0.5529,
+    "macro_auc": 0.6976,
     "per_class": {
       "Enlarged Cardiomediastinum": {
         "support": 65,
         "precision": 0.0,
         "recall": 0.0,
         "f1": 0.0,
-        "auc": 0.7437
+        "auc": 0.7342
       },
       "Cardiomegaly": {
         "support": 798,
-        "precision": 0.5156,
-        "recall": 0.4135,
-        "f1": 0.459,
-        "auc": 0.8084
+        "precision": 0.4977,
+        "recall": 0.5514,
+        "f1": 0.5232,
+        "auc": 0.8306
       },
       "Lung Opacity": {
         "support": 1589,
-        "precision": 0.6115,
-        "recall": 0.6042,
-        "f1": 0.6078,
-        "auc": 0.7504
+        "precision": 0.5806,
+        "recall": 0.7143,
+        "f1": 0.6405,
+        "auc": 0.7583
       },
       "Lung Lesion": {
         "support": 378,
-        "precision": 0.0,
-        "recall": 0.0,
-        "f1": 0.0,
-        "auc": 0.6182
+        "precision": 0.1954,
+        "recall": 0.045,
+        "f1": 0.0731,
+        "auc": 0.5992
       },
       "Edema": {
         "support": 1248,
-        "precision": 0.5503,
-        "recall": 0.4824,
-        "f1": 0.5141,
-        "auc": 0.7222
+        "precision": 0.5022,
+        "recall": 0.5497,
+        "f1": 0.5249,
+        "auc": 0.7049
       },
       "Consolidation": {
         "support": 848,
-        "precision": 0.4279,
-        "recall": 0.2276,
-        "f1": 0.2972,
-        "auc": 0.6534
+        "precision": 0.3929,
+        "recall": 0.3267,
+        "f1": 0.3567,
+        "auc": 0.6471
       },
       "Pneumonia": {
         "support": 1005,
-        "precision": 0.4956,
-        "recall": 0.3373,
-        "f1": 0.4014,
-        "auc": 0.7124
+        "precision": 0.4347,
+        "recall": 0.4935,
+        "f1": 0.4623,
+        "auc": 0.7065
       },
       "Atelectasis": {
         "support": 1561,
-        "precision": 0.6241,
-        "recall": 0.6957,
-        "f1": 0.658,
-        "auc": 0.7883
+        "precision": 0.6269,
+        "recall": 0.7201,
+        "f1": 0.6702,
+        "auc": 0.807
       },
       "Pneumothorax": {
         "support": 1545,
-        "precision": 0.3709,
-        "recall": 0.5087,
-        "f1": 0.429,
-        "auc": 0.4976
+        "precision": 0.3881,
+        "recall": 0.7204,
+        "f1": 0.5044,
+        "auc": 0.5242
       },
       "Pleural Effusion": {
         "support": 2330,
-        "precision": 0.605,
-        "recall": 0.8442,
-        "f1": 0.7049,
-        "auc": 0.659
+        "precision": 0.5671,
+        "recall": 0.9781,
+        "f1": 0.7179,
+        "auc": 0.6202
       },
       "Pleural Other": {
         "support": 175,
-        "precision": 0.0,
-        "recall": 0.0,
-        "f1": 0.0,
-        "auc": 0.6876
+        "precision": 0.1333,
+        "recall": 0.0114,
+        "f1": 0.0211,
+        "auc": 0.658
       },
       "Fracture": {
         "support": 319,
-        "precision": 0.0,
-        "recall": 0.0,
-        "f1": 0.0,
-        "auc": 0.602
+        "precision": 0.2045,
+        "recall": 0.0282,
+        "f1": 0.0496,
+        "auc": 0.6192
       },
       "Support Devices": {
         "support": 1134,
-        "precision": 0.5775,
-        "recall": 0.6376,
-        "f1": 0.606,
-        "auc": 0.8144
+        "precision": 0.636,
+        "recall": 0.6041,
+        "f1": 0.6196,
+        "auc": 0.8229
       },
       "No Finding": {
         "support": 936,
-        "precision": 0.4267,
-        "recall": 0.3451,
-        "f1": 0.3816,
-        "auc": 0.7177
+        "precision": 0.5714,
+        "recall": 0.0043,
+        "f1": 0.0085,
+        "auc": 0.7345
       }
     }
   },
   "clinical_efficacy_report": {
-    "macro_f1": 0.0588,
-    "micro_f1": 0.135,
+    "macro_f1": 0.1724,
+    "micro_f1": 0.2477,
     "macro_auc": 0.0,
     "per_class": {
       "Enlarged Cardiomediastinum": {
@@ -129,93 +129,93 @@
       },
       "Cardiomegaly": {
         "support": 798,
-        "precision": 0.6923,
-        "recall": 0.0113,
-        "f1": 0.0222,
+        "precision": 0.4895,
+        "recall": 0.0877,
+        "f1": 0.1488,
         "auc": null
       },
       "Lung Opacity": {
         "support": 1589,
-        "precision": 0.5,
-        "recall": 0.0006,
-        "f1": 0.0013,
+        "precision": 0.5902,
+        "recall": 0.1523,
+        "f1": 0.2421,
         "auc": null
       },
       "Lung Lesion": {
         "support": 378,
-        "precision": 0.0,
-        "recall": 0.0,
-        "f1": 0.0,
+        "precision": 0.1055,
+        "recall": 0.0767,
+        "f1": 0.0888,
         "auc": null
       },
       "Edema": {
         "support": 1248,
-        "precision": 0.425,
-        "recall": 0.0136,
-        "f1": 0.0264,
+        "precision": 0.5575,
+        "recall": 0.0777,
+        "f1": 0.1364,
         "auc": null
       },
       "Consolidation": {
         "support": 848,
-        "precision": 0.0,
-        "recall": 0.0,
-        "f1": 0.0,
+        "precision": 0.3143,
+        "recall": 0.0389,
+        "f1": 0.0693,
         "auc": null
       },
       "Pneumonia": {
         "support": 1005,
-        "precision": 0.3333,
-        "recall": 0.0328,
-        "f1": 0.0598,
+        "precision": 0.375,
+        "recall": 0.0925,
+        "f1": 0.1484,
         "auc": null
       },
       "Atelectasis": {
         "support": 1561,
-        "precision": 0.5362,
-        "recall": 0.0474,
-        "f1": 0.0871,
+        "precision": 0.5994,
+        "recall": 0.2377,
+        "f1": 0.3404,
         "auc": null
       },
       "Pneumothorax": {
         "support": 1545,
-        "precision": 0.3422,
-        "recall": 0.0667,
-        "f1": 0.1116,
+        "precision": 0.3883,
+        "recall": 0.0472,
+        "f1": 0.0842,
         "auc": null
       },
       "Pleural Effusion": {
         "support": 2330,
-        "precision": 0.5,
-        "recall": 0.0678,
-        "f1": 0.1194,
+        "precision": 0.7549,
+        "recall": 0.1163,
+        "f1": 0.2016,
         "auc": null
       },
       "Pleural Other": {
         "support": 175,
-        "precision": 0.0,
-        "recall": 0.0,
-        "f1": 0.0,
+        "precision": 0.0493,
+        "recall": 0.0629,
+        "f1": 0.0553,
         "auc": null
       },
       "Fracture": {
         "support": 319,
-        "precision": 0.0,
-        "recall": 0.0,
-        "f1": 0.0,
+        "precision": 0.0947,
+        "recall": 0.0282,
+        "f1": 0.0435,
         "auc": null
       },
       "Support Devices": {
         "support": 1134,
-        "precision": 0.3913,
-        "recall": 0.0159,
-        "f1": 0.0305,
+        "precision": 0.4112,
+        "recall": 0.4594,
+        "f1": 0.434,
         "auc": null
       },
       "No Finding": {
         "support": 936,
-        "precision": 0.2293,
-        "recall": 0.8974,
-        "f1": 0.3653,
+        "precision": 0.2875,
+        "recall": 0.7799,
+        "f1": 0.4201,
         "auc": null
       }
     }
